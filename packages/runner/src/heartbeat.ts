@@ -162,13 +162,13 @@ async function publishHeartbeat(redis: Redis, metrics: RunnerMetrics): Promise<v
  * @param redis - Redis client
  * @param runnerId - Unique runner identifier (e.g. Droplet ID, hostname, or nanoid)
  * @param getActiveRuns - Callback that returns current active run count and IDs
- * @param maxConcurrentRuns - Max concurrent runs this runner supports
+ * @param maxConcurrentRuns - Max concurrent runs this runner supports (static or live getter)
  */
 export function startHeartbeat(
   redis: Redis,
   runnerId: string,
   getActiveRuns: () => { count: number; ids: string[] },
-  maxConcurrentRuns: number
+  maxConcurrentRuns: number | (() => number)
 ): void {
   console.log(
     `[Heartbeat] Starting for runner ${runnerId} (every ${HEARTBEAT_INTERVAL_MS / 1000}s)`
@@ -178,7 +178,9 @@ export function startHeartbeat(
   const send = async () => {
     try {
       const { count, ids } = getActiveRuns();
-      const metrics = collectMetrics(runnerId, count, ids, maxConcurrentRuns);
+      const maxRuns =
+        typeof maxConcurrentRuns === 'function' ? maxConcurrentRuns() : maxConcurrentRuns;
+      const metrics = collectMetrics(runnerId, count, ids, maxRuns);
       await publishHeartbeat(redis, metrics);
     } catch (err) {
       console.error('[Heartbeat] Failed to send:', (err as Error).message);

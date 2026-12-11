@@ -10,6 +10,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import { nanoid } from 'nanoid';
 import { query } from '../db/index.js';
 import { redis } from '../storage/redis.js';
+import { getCachedExecutionConfig } from '../storage/settings.js';
 import { authenticate } from '../auth/middleware.js';
 import { appendSearchCondition } from '../db/search.js';
 import { CreateTaskSchema, UpdateTaskSchema, RunTaskSchema } from '../schemas/tasks.js';
@@ -387,8 +388,17 @@ export const tasksRoutes: FastifyPluginAsync = async (fastify) => {
 
       const effectiveOrgId = task.org_id ?? actor.org_id ?? null;
       const effectiveInput = mergeTaskInput(task.input, body.input);
-      const timeout = body.timeout ?? task.options?.timeoutSecs ?? actor.default_run_options?.timeoutSecs ?? 3600;
-      const memory = body.memory ?? task.options?.memoryMbytes ?? actor.default_run_options?.memoryMbytes ?? 1024;
+      const execDefaults = await getCachedExecutionConfig();
+      const timeout =
+        body.timeout ??
+        task.options?.timeoutSecs ??
+        actor.default_run_options?.timeoutSecs ??
+        execDefaults.defaultTimeoutSecs;
+      const memory =
+        body.memory ??
+        task.options?.memoryMbytes ??
+        actor.default_run_options?.memoryMbytes ??
+        execDefaults.defaultMemoryMb;
       const priority = actor.priority || Boolean(body.priority);
 
       const datasetId = nanoid();

@@ -19,6 +19,7 @@ import { getApiVersion } from '../version.js';
 import { config } from '../config.js';
 import { query } from '../db/index.js';
 import { redis } from '../storage/redis.js';
+import { getEffectiveExecutionConfig } from '../storage/settings.js';
 
 export interface SystemInfo {
   version: string;
@@ -37,17 +38,6 @@ export interface SystemInfo {
   };
 }
 
-/**
- * Same int-env helper as the runner uses — non-finite or missing values fall
- * back to documented defaults rather than producing NaN downstream.
- */
-function intEnv(name: string, defaultVal: number): number {
-  const raw = process.env[name];
-  if (!raw) return defaultVal;
-  const n = parseInt(raw, 10);
-  return Number.isFinite(n) ? n : defaultVal;
-}
-
 export const systemRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('preHandler', authenticate);
 
@@ -64,16 +54,20 @@ export const systemRoutes: FastifyPluginAsync = async (fastify) => {
     // differ (DO bumps memory to 2048, local-docker stays at the runner
     // default 1024). For single-host (scaler off, API and runner share
     // env), the API-side env is the right source.
-    const executionDefaults = scalerCfg.enabled
-      ? {
-          maxConcurrentRuns: scalerCfg.runsPerRunner,
-          ...getProviderExecutionDefaults(scalerCfg.provider),
-        }
-      : {
-          maxConcurrentRuns: intEnv('MAX_CONCURRENT_RUNS', 10),
-          defaultMemoryMb: intEnv('DEFAULT_MEMORY_MB', 1024),
-          defaultTimeoutSecs: intEnv('DEFAULT_TIMEOUT_SECS', 3600),
-        };
+    let executionDefaults: SystemInfo['executionDefaults'];
+    if (scalerCfg.enabled) {
+      executionDefaults = {
+        maxConcurrentRuns: scalerCfg.runsPerRunner,
+        ...getProviderExecutionDefaults(scalerCfg.provider),
+      };
+    } else {
+      const effective = await getEffectiveExecutionConfig();
+      executionDefaults = {
+        maxConcurrentRuns: effective.maxConcurrentRuns,
+        defaultMemoryMb: effective.defaultMemoryMb,
+        defaultTimeoutSecs: effective.defaultTimeoutSecs,
+      };
+    }
 
     const body: SystemInfo = {
       version: getApiVersion(),

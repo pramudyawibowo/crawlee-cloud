@@ -25,6 +25,11 @@ import {
   getActiveRunCount,
   getActiveRunIds,
 } from './queue.js';
+import {
+  getEffectiveDefaultMemoryMb,
+  getEffectiveDefaultTimeoutSecs,
+  getEffectiveMaxConcurrentRuns,
+} from './runtime-settings.js';
 import { startHeartbeat, stopHeartbeat } from './heartbeat.js';
 import { logClientErrors } from './client-errors.js';
 import { platformConfigProblems } from './startup-checks.js';
@@ -40,9 +45,12 @@ async function main() {
   console.log('Crawlee Platform Runner');
   console.log('='.repeat(60));
   console.log(`API URL: ${config.apiBaseUrl}`);
-  console.log(`Max concurrent runs: ${String(config.maxConcurrentRuns)}`);
-  console.log(`Default memory: ${String(config.defaultMemoryMb)}MB`);
-  console.log(`Default timeout: ${String(config.defaultTimeoutSecs)}s`);
+  console.log(`Env max concurrent runs: ${String(config.maxConcurrentRuns)}`);
+  console.log(`Env default memory: ${String(config.defaultMemoryMb)}MB`);
+  console.log(`Env default timeout: ${String(config.defaultTimeoutSecs)}s`);
+  console.log(
+    `Host RAM: ${String(config.hostTotalMemoryMb)}MB (reserve: ${String(config.memoryReserveMb)}MB)`
+  );
   console.log(
     `Image pull policy: ${config.imagePullPolicy} (cache TTL: ${String(config.imagePullCacheTtlSecs)}s)`
   );
@@ -74,9 +82,15 @@ async function main() {
     void prewarmConfiguredImages();
   }
 
-  // Initialize job queue
+  // Initialize job queue (also loads live execution settings from DB)
   console.log('Initializing job queue...');
   await initJobQueue();
+
+  console.log(
+    `Effective execution limits: maxConcurrentRuns=${String(getEffectiveMaxConcurrentRuns())}, ` +
+      `defaultMemoryMb=${String(getEffectiveDefaultMemoryMb())}MB, ` +
+      `defaultTimeoutSecs=${String(getEffectiveDefaultTimeoutSecs())}s`
+  );
 
   // Start heartbeat (publishes metrics to Redis for the scaler).
   // config.runnerId is the same identity claimNextRun stamps onto runs
@@ -87,7 +101,7 @@ async function main() {
     heartbeatRedis,
     runnerId,
     () => ({ count: getActiveRunCount(), ids: getActiveRunIds() }),
-    config.maxConcurrentRuns
+    () => getEffectiveMaxConcurrentRuns()
   );
 
   // Start processing runs (startProcessing logs its own banner — no duplicate here)

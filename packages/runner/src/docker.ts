@@ -691,6 +691,7 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
     Labels: {
       'crawlee-cloud.run-id': runId,
       'crawlee-cloud.actor-id': actorId,
+      'crawlee-cloud.memory-mb': String(memoryMb),
     },
   });
 
@@ -813,8 +814,12 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
   // Best-effort: a failed inspect must not break run terminalization.
   let oomKilled = false;
   try {
-    const info = await container.inspect();
-    oomKilled = info.State?.OOMKilled === true;
+    const inspected = await waitWithTimeout(container.inspect(), 10_000);
+    if (inspected.timedOut) {
+      console.warn(`[${runId}] Inspect after exit timed out after 10s (continuing)`);
+    } else {
+      oomKilled = inspected.value.State?.OOMKilled === true;
+    }
   } catch (err) {
     console.warn(`[${runId}] Inspect after exit failed: ${(err as Error).message}`);
   }
@@ -838,8 +843,14 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
   // processRun's catch, flip this finished (possibly exit-0) run to
   // FAILED, and even re-execute it via maybeRetryRun.
   try {
-    await container.remove();
-    console.log(`[${runId}] Container removed`);
+    const removed = await waitWithTimeout(container.remove({ force: true }), 15_000);
+    if (removed.timedOut) {
+      console.warn(
+        `[${runId}] Container remove timed out after 15s (continuing terminalization; periodic cleanup will retry)`
+      );
+    } else {
+      console.log(`[${runId}] Container removed`);
+    }
   } catch (err) {
     console.warn(
       `[${runId}] Container remove failed (already removed?): ${(err as Error).message}`
@@ -1631,6 +1642,90 @@ export async function listRunningContainers(): Promise<Docker.ContainerInfo[]> {
     },
   });
   return containers;
+}
+
+let cachedDockerHostId: string | null | undefined;
+const containerMemoryCache = new Map<string, number>();
+
+/**
+ * Unique ID of the Docker daemon this runner talks to.
+ * Two runner containers mounted to the same /var/run/docker.sock receive the
+ * identical ID; runners on separate VMs/droplets receive distinct IDs.
+ */
+export async function getDockerHostId(): Promise<string | null> {
+  if (cachedDockerHostId !== undefined) return cachedDockerHostId;
+  try {
+    const info = (await docker.info()) as { ID?: unknown };
+    const id = typeof info?.ID === 'string' ? info.ID.trim() : '';
+    cachedDockerHostId = id || null;
+  } catch {
+    cachedDockerHostId = null;
+  }
+  return cachedDockerHostId;
+}
+
+/**
+ * Snapshot of all live actor containers (running, created, restarting) on this
+ * Docker host, keyed by runId with their effective memory limit in MB.
+ *
+ * Uses the `crawlee-cloud.memory-mb` label stamped at container creation so
+ * the common path is ONE listContainers() call with zero per-container inspect
+ * calls. For older containers without that label, falls back to a cached
+ * inspect() of HostConfig.Memory (and finally `fallbackMemoryMb`).
+ */
+export async function getHostActorContainerOccupancy(
+  fallbackMemoryMb: number = config.defaultMemoryMb
+): Promise<Map<string, number>> {
+  const containers = await docker.listContainers({
+    all: true,
+    filters: {
+      label: ['crawlee-cloud.run-id'],
+      status: ['running', 'created', 'restarting'],
+    },
+  });
+
+  const liveIds = new Set<string>();
+  const occupancy = new Map<string, number>();
+
+  for (const containerInfo of containers) {
+    liveIds.add(containerInfo.Id);
+    const runId = containerInfo.Labels?.['crawlee-cloud.run-id'];
+    if (!runId) continue;
+
+    const labelMemRaw = containerInfo.Labels?.['crawlee-cloud.memory-mb'];
+    const labelMem = labelMemRaw ? Number(labelMemRaw) : NaN;
+    let memMb: number;
+
+    if (Number.isFinite(labelMem) && labelMem > 0) {
+      memMb = Math.round(labelMem);
+    } else {
+      const cached = containerMemoryCache.get(containerInfo.Id);
+      if (cached !== undefined) {
+        memMb = cached;
+      } else {
+        memMb = fallbackMemoryMb;
+        try {
+          const inspected = await docker.getContainer(containerInfo.Id).inspect();
+          const hostMemBytes = inspected.HostConfig?.Memory;
+          if (typeof hostMemBytes === 'number' && hostMemBytes > 0) {
+            memMb = Math.max(1, Math.round(hostMemBytes / (1024 * 1024)));
+          }
+        } catch {
+          // Container may have exited mid-inspect; use fallback
+        }
+        containerMemoryCache.set(containerInfo.Id, memMb);
+      }
+    }
+
+    const prev = occupancy.get(runId);
+    occupancy.set(runId, prev === undefined ? memMb : Math.max(prev, memMb));
+  }
+
+  for (const cachedId of containerMemoryCache.keys()) {
+    if (!liveIds.has(cachedId)) containerMemoryCache.delete(cachedId);
+  }
+
+  return occupancy;
 }
 
 /**

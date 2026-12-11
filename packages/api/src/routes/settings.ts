@@ -17,9 +17,11 @@ import {
   type OidcSystemSettings,
   type ExecutionSystemSettings,
 } from '../storage/settings.js';
+import { redis } from '../storage/redis.js';
 import { testOidcDiscovery } from '../auth/oidc.js';
 
 const MASKED_SECRET = '••••••••';
+export const EXECUTION_SETTINGS_CHANNEL = 'settings:execution-updated';
 
 const oidcUpdateSchema = z.object({
   enabled: z.boolean(),
@@ -173,6 +175,13 @@ export const settingsRoutes: FastifyPluginAsync = async (fastify) => {
     };
 
     await setSystemSetting('system.execution', updated, request.user?.id);
+
+    // Notify live runners immediately so updated limits take effect without restart
+    if (redis && typeof redis.publish === 'function') {
+      redis.publish(EXECUTION_SETTINGS_CHANNEL, JSON.stringify(updated)).catch((err: unknown) => {
+        console.warn('[Settings] Failed to publish execution settings update:', err);
+      });
+    }
 
     return reply.send({ data: updated });
   });

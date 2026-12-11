@@ -20,6 +20,7 @@ import { LocalDockerProvider } from './providers/local-docker.js';
 let provider: RunnerProvider;
 let config: ScalerConfig;
 let intervalHandle: ReturnType<typeof setInterval> | null = null;
+let initialReapHandle: ReturnType<typeof setTimeout> | null = null;
 let isScaling = false;
 let wasLeader: boolean | undefined = undefined;
 
@@ -1430,12 +1431,67 @@ export function loadScalerConfig(): ScalerConfig {
   };
 }
 
+/**
+ * Lightweight zombie-run reaper used when SCALER_ENABLED != true (e.g.
+ * single-VPS Docker Compose). Uses the same heartbeat cross-check and
+ * timeout + PICKUP_GRACE_MS gate as scalingLoop so crashed-runner RUNNING
+ * rows are eventually terminalized even without an auto-scaler.
+ */
+export async function reapZombiesStandalone(): Promise<void> {
+  if (isScaling) return;
+  isScaling = true;
+  try {
+    await withAdvisoryLock(LOCK_IDS.scaler, async (client) => {
+      const stats = await getQueueStats();
+      if (stats.running <= 0) return;
+
+      const heartbeatKeys = await scanKeys('runner:heartbeat:*');
+      const claimedRunIds = new Set<string>();
+      if (heartbeatKeys.length > 0) {
+        const values = await redis.mget(...heartbeatKeys);
+        for (const val of values) {
+          if (!val) continue;
+          try {
+            const hb = JSON.parse(val) as { runIds?: unknown };
+            if (Array.isArray(hb.runIds)) {
+              for (const id of hb.runIds) {
+                if (typeof id === 'string') claimedRunIds.add(id);
+              }
+            }
+          } catch {
+            // skip malformed heartbeat
+          }
+        }
+      }
+
+      const runningRows = await fetchRunningRows(stats.running);
+      await reapZombieRuns(client, findZombieRuns(runningRows, claimedRunIds));
+    });
+  } catch (err) {
+    console.error('[Scaler] Standalone zombie-run reap error:', (err as Error).message);
+  } finally {
+    isScaling = false;
+  }
+}
+
 /** Initialize and start the auto-scaler. Safe to call when disabled — returns immediately. */
 export async function initScaler(): Promise<void> {
   config = loadScalerConfig();
 
   if (!config.enabled) {
-    console.log('[Scaler] Disabled (SCALER_ENABLED != true)');
+    console.log(
+      '[Scaler] Disabled (SCALER_ENABLED != true) — starting standalone zombie-run reaper'
+    );
+    const ZOMBIE_REAP_INTERVAL_MS = 60_000;
+    initialReapHandle = setTimeout(() => {
+      initialReapHandle = null;
+      void reapZombiesStandalone();
+    }, 5_000);
+    if (typeof initialReapHandle.unref === 'function') initialReapHandle.unref();
+    intervalHandle = setInterval(() => {
+      void reapZombiesStandalone();
+    }, ZOMBIE_REAP_INTERVAL_MS);
+    if (typeof intervalHandle.unref === 'function') intervalHandle.unref();
     return;
   }
 
@@ -1478,6 +1534,10 @@ export async function initScaler(): Promise<void> {
 
 /** Stop the auto-scaler. Does NOT destroy runners. */
 export function stopScaler(): void {
+  if (initialReapHandle) {
+    clearTimeout(initialReapHandle);
+    initialReapHandle = null;
+  }
   if (intervalHandle) {
     clearInterval(intervalHandle);
     intervalHandle = null;

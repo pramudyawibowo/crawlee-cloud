@@ -14,6 +14,7 @@ import { CronExpressionParser } from 'cron-parser';
 import { nanoid } from 'nanoid';
 import { query, withAdvisoryLock, LOCK_IDS } from './db/index.js';
 import { redis } from './storage/redis.js';
+import { getCachedExecutionConfig } from './storage/settings.js';
 import { config } from './config.js';
 
 interface ScheduleRow {
@@ -129,8 +130,9 @@ async function triggerScheduledRun(schedule: ScheduleRow): Promise<void> {
       return;
     }
     const actorDefaults = actorRow.rows[0].default_run_options ?? null;
-    const timeoutSecs = actorDefaults?.timeoutSecs ?? 3600;
-    const memoryMbytes = actorDefaults?.memoryMbytes ?? 1024;
+    const execDefaults = await getCachedExecutionConfig();
+    const timeoutSecs = actorDefaults?.timeoutSecs ?? execDefaults.defaultTimeoutSecs;
+    const memoryMbytes = actorDefaults?.memoryMbytes ?? execDefaults.defaultMemoryMb;
     const orgId =
       (schedule as { org_id?: string | null }).org_id ?? actorRow.rows[0].org_id ?? null;
 

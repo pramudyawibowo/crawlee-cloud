@@ -17,7 +17,16 @@ import {
   clampMemoryToHost,
   cleanupDocker,
   invalidateImagePullCache,
+  getDockerHostId,
+  getHostActorContainerOccupancy,
 } from './docker.js';
+import {
+  applyExecutionSettings,
+  getEffectiveDefaultMemoryMb,
+  getEffectiveDefaultTimeoutSecs,
+  getEffectiveMaxConcurrentRuns,
+  refreshExecutionSettings,
+} from './runtime-settings.js';
 import { getAvailableMemoryMb, getDiskUsageRatio } from './heartbeat.js';
 import { logClientErrors, logPoolErrors } from './client-errors.js';
 import { applyWebhookTemplate } from './webhook-template.js';
@@ -163,6 +172,210 @@ const activeRunMemoryMb = new Map<string, number>();
 // the poll fires every second and would otherwise flood the journal.
 let memoryThrottled = false;
 let diskThrottled = false;
+let hostConcurrencyThrottled = false;
+let jobQueueInitialized = false;
+let dockerHostId: string | null = null;
+
+const HOST_CLAIMS_TTL_SECS = 90;
+const HOST_CLAIM_LOCK_TTL_MS = 5000;
+const RELEASE_LOCK_LUA =
+  "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+
+export interface HostOccupancy {
+  activeRunCount: number;
+  activeMemoryMb: number;
+}
+
+/**
+ * Compute deduplicated host-wide active run count and effective memory limit
+ * across:
+ *   1. This runner's in-process active runs (including runs pulling images)
+ *   2. Sibling runners sharing the same Docker host (via Redis host-claims)
+ *   3. Live actor containers on this Docker daemon (including orphans after a
+ *      runner restart)
+ *
+ * Pure function exported for unit testing.
+ */
+export function computeHostOccupancy(
+  localRunMemoryMb: ReadonlyMap<string, number>,
+  siblingRunMemoryMb: ReadonlyMap<string, number> | null,
+  dockerRunMemoryMb: ReadonlyMap<string, number> | null,
+  usableMb: number
+): HostOccupancy {
+  const merged = new Map<string, number>();
+  const mergeSource = (source: ReadonlyMap<string, number> | null) => {
+    if (!source) return;
+    for (const [runId, memMb] of source.entries()) {
+      if (!Number.isFinite(memMb) || memMb <= 0) continue;
+      const clamped = Math.min(memMb, usableMb);
+      const prev = merged.get(runId);
+      merged.set(runId, prev === undefined ? clamped : Math.max(prev, clamped));
+    }
+  };
+
+  mergeSource(dockerRunMemoryMb);
+  mergeSource(siblingRunMemoryMb);
+  mergeSource(localRunMemoryMb);
+
+  let activeMemoryMb = 0;
+  for (const mem of merged.values()) activeMemoryMb += mem;
+  return {
+    activeRunCount: merged.size,
+    activeMemoryMb,
+  };
+}
+
+function hostClaimsKey(hostId: string, runnerId: string = config.runnerId): string {
+  return `runner:host-claims:${hostId}:${runnerId}`;
+}
+
+async function publishHostClaimsSnapshot(): Promise<void> {
+  if (!redis || !dockerHostId) return;
+  const key = hostClaimsKey(dockerHostId);
+  try {
+    if (activeRunMemoryMb.size === 0) {
+      await redis.del(key);
+    } else {
+      await redis.set(
+        key,
+        JSON.stringify(Object.fromEntries(activeRunMemoryMb)),
+        'EX',
+        HOST_CLAIMS_TTL_SECS
+      );
+    }
+  } catch (err) {
+    console.warn(`[Runner] Failed to publish host claims snapshot: ${(err as Error).message}`);
+  }
+}
+
+async function readSiblingHostClaims(): Promise<Map<string, number> | null> {
+  if (!redis || !dockerHostId) return null;
+  const ownKey = hostClaimsKey(dockerHostId);
+  const pattern = `runner:host-claims:${dockerHostId}:*`;
+  const siblingKeys: string[] = [];
+  let cursor = '0';
+  do {
+    const [next, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+    for (const k of keys) {
+      if (k !== ownKey) siblingKeys.push(k);
+    }
+    cursor = next;
+  } while (cursor !== '0');
+
+  if (siblingKeys.length === 0) return new Map();
+
+  const values = await redis.mget(...siblingKeys);
+  const combined = new Map<string, number>();
+  for (const raw of values) {
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      for (const [runId, mem] of Object.entries(parsed)) {
+        if (typeof mem === 'number' && Number.isFinite(mem) && mem > 0) {
+          const prev = combined.get(runId);
+          combined.set(runId, prev === undefined ? mem : Math.max(prev, mem));
+        }
+      }
+    } catch {
+      // Ignore malformed entry
+    }
+  }
+  return combined;
+}
+
+/**
+ * Short-lived per-Docker-host Redis mutex so two sibling runners sharing the
+ * same physical host do not concurrently claim past the host's RAM or
+ * concurrency cap during a burst. Returns null if held by a sibling (caller
+ * skips this tick); fails open on Redis errors so Docker occupancy still guards
+ * a single-host deployment.
+ */
+async function acquireDefaultHostClaimLock(): Promise<(() => Promise<void>) | null> {
+  if (!redis || !dockerHostId) return async () => undefined;
+  const lockKey = `runner:host-claim-lock:${dockerHostId}`;
+  const token = `${config.runnerId}:${nanoid(8)}`;
+  try {
+    const acquired = await redis.set(lockKey, token, 'PX', HOST_CLAIM_LOCK_TTL_MS, 'NX');
+    if (acquired !== 'OK') return null;
+    return async () => {
+      try {
+        await redis.eval(RELEASE_LOCK_LUA, 1, lockKey, token);
+      } catch {
+        // Lock expires automatically via PX TTL
+      }
+    };
+  } catch {
+    return async () => undefined;
+  }
+}
+
+/**
+ * Retry a critical DB write (run terminalization) on transient PG errors so a
+ * brief connection drop or pool blip never strands an exited container as
+ * permanently RUNNING in PostgreSQL. Exported for unit tests.
+ */
+export async function queryWithRetry<T>(
+  op: () => Promise<T>,
+  label: string,
+  options: { maxAttempts?: number; baseDelayMs?: number } = {}
+): Promise<T> {
+  const maxAttempts = options.maxAttempts ?? 3;
+  const baseDelayMs = options.baseDelayMs ?? 500;
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await op();
+    } catch (err) {
+      lastErr = err;
+      if (attempt === maxAttempts) break;
+      const delayMs = baseDelayMs * Math.pow(3, attempt - 1);
+      console.warn(
+        `[Runner] ${label} failed (attempt ${String(attempt)}/${String(maxAttempts)}): ${(err as Error).message} — retrying in ${String(delayMs)}ms`
+      );
+      await sleep(delayMs);
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * Mark DB rows stamped with THIS runner's runner_id as FAILED if they are still
+ * RUNNING in PostgreSQL, not tracked in this process, AND have no live Docker
+ * container on this host (e.g. runner restarted after container exited).
+ */
+export async function reconcileOrphanedRuns(
+  dbPool: Pick<pg.Pool, 'query'>,
+  ownActiveRunIds: ReadonlySet<string>,
+  liveDockerRunIds: ReadonlySet<string>,
+  runnerId: string = config.runnerId
+): Promise<string[]> {
+  const result = await dbPool.query<{ id: string }>(
+    `SELECT id FROM runs WHERE status = 'RUNNING' AND runner_id = $1`,
+    [runnerId]
+  );
+  const orphanedIds = result.rows
+    .map((r) => r.id)
+    .filter((id) => !ownActiveRunIds.has(id) && !liveDockerRunIds.has(id));
+  if (orphanedIds.length === 0) return [];
+
+  const updated = await dbPool.query<{ id: string }>(
+    `UPDATE runs
+     SET status = 'FAILED',
+         finished_at = NOW(),
+         modified_at = NOW(),
+         status_message = 'Runner restarted while run was in progress (container no longer running)'
+     WHERE id = ANY($1) AND status = 'RUNNING'
+     RETURNING id`,
+    [orphanedIds]
+  );
+  const failedIds = updated.rows.map((r) => r.id);
+  if (failedIds.length > 0) {
+    console.warn(
+      `[Runner] Reconciled ${String(failedIds.length)} orphaned RUNNING run(s) for ${runnerId}: ${failedIds.join(', ')}`
+    );
+  }
+  return failedIds;
+}
 
 export function stopProcessing(): void {
   shuttingDown = true;
@@ -186,6 +399,8 @@ export async function initJobQueue(): Promise<void> {
       connectionString: config.databaseUrl,
       ssl: ssl !== undefined ? ssl : undefined,
       max: config.dbPoolMax,
+      connectionTimeoutMillis: 15_000,
+      query_timeout: 30_000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
     }),
@@ -209,9 +424,34 @@ export async function initJobQueue(): Promise<void> {
     console.warn('Make sure the API server has started and created the runner key.');
   }
 
-  // Subscribe to run and image-update notifications
+  // Load Docker daemon identity for host-wide admission accounting across
+  // sibling runners sharing the same Docker socket.
+  dockerHostId = await getDockerHostId();
+
+  // Load live execution settings overrides from PostgreSQL (Settings UI)
+  await refreshExecutionSettings(pool);
+
+  // Reconcile dead pre-restart runs stamped with this runner_id
+  try {
+    const liveContainers = await getHostActorContainerOccupancy(getEffectiveDefaultMemoryMb());
+    await reconcileOrphanedRuns(
+      pool,
+      activeRunIds,
+      new Set(liveContainers.keys()),
+      config.runnerId
+    );
+  } catch (err) {
+    console.warn(`[Runner] Startup orphan reconciliation failed: ${(err as Error).message}`);
+  }
+
+  // Subscribe to run, image-update, and execution-settings notifications
   const subscriber = logClientErrors(new Redis(config.redisUrl), 'redis-subscriber');
-  await subscriber.subscribe('run:new', 'run:abort', 'actor:image-updated');
+  await subscriber.subscribe(
+    'run:new',
+    'run:abort',
+    'actor:image-updated',
+    'settings:execution-updated'
+  );
 
   const onAbort = createAbortHandler(
     () => activeRunIds,
@@ -230,10 +470,20 @@ export async function initJobQueue(): Promise<void> {
       console.log(`[Runner] Invalidated image pull cache for ${image || 'all images'}`);
       return;
     }
+    if (channel === 'settings:execution-updated') {
+      try {
+        applyExecutionSettings(JSON.parse(message));
+      } catch {
+        void refreshExecutionSettings(pool);
+      }
+      void processNextRun();
+      return;
+    }
     console.log(`New run notification: ${message}`);
     void processNextRun();
   });
 
+  jobQueueInitialized = true;
   console.log('Job queue initialized');
 }
 
@@ -284,6 +534,29 @@ export async function startProcessing(): Promise<void> {
     while (!shuttingDown) {
       await processWebhookRetries();
       await sleep(10_000);
+    }
+  })();
+
+  // Periodic maintenance (every 30s): converge execution settings if a pub/sub
+  // message was missed, keep host-claims TTL alive for long runs, and reap any
+  // pre-restart orphaned runs whose Docker containers have since exited.
+  void (async () => {
+    while (!shuttingDown) {
+      await sleep(30_000);
+      if (shuttingDown) break;
+      await refreshExecutionSettings(pool);
+      await publishHostClaimsSnapshot();
+      try {
+        const liveContainers = await getHostActorContainerOccupancy(getEffectiveDefaultMemoryMb());
+        await reconcileOrphanedRuns(
+          pool,
+          activeRunIds,
+          new Set(liveContainers.keys()),
+          config.runnerId
+        );
+      } catch {
+        // Non-fatal: next sweep retries
+      }
     }
   })();
 
@@ -364,7 +637,7 @@ export async function claimNextRun(
       config.runnerPriceHourly,
       config.runnerProvider,
       memoryHeadroomMb,
-      config.defaultMemoryMb,
+      getEffectiveDefaultMemoryMb(),
       usableMb,
       config.starvedReadyWaitSecs,
     ]
@@ -386,6 +659,9 @@ export async function processNextRun(
     getDiskUsageRatio?: () => number;
     runProcessor?: (run: RunJob) => Promise<void>;
     cleanup?: () => Promise<void>;
+    getHostContainerMemory?: () => Promise<Map<string, number> | null>;
+    getSiblingHostClaims?: () => Promise<Map<string, number> | null>;
+    acquireHostClaimLock?: () => Promise<(() => Promise<void>) | null>;
   } = {}
 ): Promise<void> {
   const db = deps.db ?? pool;
@@ -393,8 +669,10 @@ export async function processNextRun(
   const getDiskRatio = deps.getDiskUsageRatio ?? getDiskUsageRatio;
   const runProcessor = deps.runProcessor ?? processRun;
   const cleanup = deps.cleanup ?? cleanupDocker;
+  const maxConcurrent = getEffectiveMaxConcurrentRuns();
+  const defaultMemoryMb = getEffectiveDefaultMemoryMb();
 
-  if (shuttingDown || isProcessing || activeRuns >= config.maxConcurrentRuns) {
+  if (shuttingDown || isProcessing || activeRuns >= maxConcurrent) {
     return;
   }
 
@@ -458,29 +736,86 @@ export async function processNextRun(
       console.log('[Runner] Host disk pressure cleared — resuming claims');
     }
 
-    // Memory-aware admission: gate the claim on the sum of active
-    // container LIMITS so co-located worst cases stay under what the
-    // kernel can enforce (2 x 2048MB limits on a 3912MB host was the
-    // 2026-07-16 host-wedge). No gate when idle — see claimNextRun.
-    const activeMemMb = [...activeRunMemoryMb.values()].reduce((a, b) => a + b, 0);
-    const headroomMb = activeRuns === 0 ? null : usableMb - activeMemMb;
-    if (headroomMb !== null && headroomMb <= 0) {
-      return; // No room for even the smallest run — skip the round-trip.
+    // Serialize admission checks across sibling runners sharing the same
+    // Docker host so bursts cannot race past the host's RAM or concurrency cap.
+    const lockAcquirer =
+      deps.acquireHostClaimLock ??
+      (jobQueueInitialized && dockerHostId ? acquireDefaultHostClaimLock : null);
+    const releaseLock = lockAcquirer ? await lockAcquirer() : null;
+    if (lockAcquirer && releaseLock === null) {
+      return; // Sibling runner on this host is mid-claim; retry next tick.
     }
 
-    // Claim the next pending run (priority runs first, FIFO within each
-    // group, among runs that fit, respecting delayed retries)
-    const run = await claimNextRun(db, headroomMb);
+    let claimedRun: RunJob | null = null;
+    try {
+      const dockerOccupancy = deps.getHostContainerMemory
+        ? await deps.getHostContainerMemory()
+        : jobQueueInitialized
+          ? await getHostActorContainerOccupancy(defaultMemoryMb).catch(() => null)
+          : null;
+      const siblingClaims = deps.getSiblingHostClaims
+        ? await deps.getSiblingHostClaims()
+        : jobQueueInitialized && dockerHostId
+          ? await readSiblingHostClaims().catch(() => null)
+          : null;
 
-    if (!run) {
-      return; // No pending runs
+      // Host-wide admission: combine this runner's active runs, sibling
+      // runners' in-flight claims on this same Docker host, and all live
+      // actor containers on this Docker daemon (including post-restart orphans).
+      const occupancy = computeHostOccupancy(
+        activeRunMemoryMb,
+        siblingClaims,
+        dockerOccupancy,
+        usableMb
+      );
+
+      if (occupancy.activeRunCount >= maxConcurrent) {
+        if (!hostConcurrencyThrottled) {
+          hostConcurrencyThrottled = true;
+          console.warn(
+            `[Runner] Host at max concurrency (${String(occupancy.activeRunCount)}/${String(maxConcurrent)} active runs) — pausing claims`
+          );
+        }
+        return;
+      }
+      if (hostConcurrencyThrottled) {
+        hostConcurrencyThrottled = false;
+      }
+
+      // Memory-aware admission: gate the claim on the sum of active
+      // container LIMITS across the host so co-located worst cases stay under
+      // what the kernel can enforce. No gate when host is idle — see claimNextRun.
+      const headroomMb =
+        occupancy.activeRunCount === 0 ? null : usableMb - occupancy.activeMemoryMb;
+      if (headroomMb !== null && headroomMb <= 0) {
+        return; // No room for even the smallest run — skip the round-trip.
+      }
+
+      // Claim the next pending run (priority runs first, FIFO within each
+      // group, among runs that fit, respecting delayed retries)
+      claimedRun = await claimNextRun(db, headroomMb);
+      if (!claimedRun) {
+        return; // No pending runs
+      }
+
+      activeRuns++;
+      activeRunIds.add(claimedRun.id);
+      activeRunMemoryMb.set(
+        claimedRun.id,
+        Math.min(claimedRun.memory_mbytes ?? defaultMemoryMb, usableMb)
+      );
+
+      // Publish before releasing the host lock so sibling runners immediately
+      // see this reservation even before its Docker container is created.
+      if (jobQueueInitialized && dockerHostId) {
+        await publishHostClaimsSnapshot();
+      }
+    } finally {
+      if (releaseLock) await releaseLock();
     }
 
+    const run = claimedRun;
     console.log(`Processing run ${run.id}`);
-
-    activeRuns++;
-    activeRunIds.add(run.id);
-    activeRunMemoryMb.set(run.id, Math.min(run.memory_mbytes ?? config.defaultMemoryMb, usableMb));
 
     // Process in background
     void runProcessor(run).finally(() => {
@@ -488,6 +823,9 @@ export async function processNextRun(
       activeRunIds.delete(run.id);
       abortedRunIds.delete(run.id);
       activeRunMemoryMb.delete(run.id);
+      if (jobQueueInitialized && dockerHostId) {
+        void publishHostClaimsSnapshot();
+      }
     });
   } catch (err) {
     // A failed claim must cost one poll tick, not the process. Without
@@ -514,7 +852,7 @@ async function processRun(run: RunJob): Promise<void> {
   // the container limit, APIFY_MEMORY_MBYTES, and the OOM status message
   // must agree, or the actor sizes itself for RAM the cgroup won't grant.
   const effectiveMemoryMb = clampMemoryToHost(
-    run.memory_mbytes ?? config.defaultMemoryMb,
+    run.memory_mbytes ?? getEffectiveDefaultMemoryMb(),
     config.hostTotalMemoryMb,
     config.memoryReserveMb
   );
@@ -602,7 +940,7 @@ async function processRun(run: RunJob): Promise<void> {
         imageId,
         env,
         memoryMb: effectiveMemoryMb,
-        timeoutSecs: run.timeout_secs,
+        timeoutSecs: run.timeout_secs ?? getEffectiveDefaultTimeoutSecs(),
         // Checked after the image pull, before container start — an abort
         // arriving mid-pull has no container for stopRun to stop.
         isAborted: () => abortedRunIds.has(run.id),
@@ -655,8 +993,10 @@ async function processRun(run: RunJob): Promise<void> {
     // signal that some other path won the race — usually Actor.fail()).
     // COALESCE keeps any message written by an earlier path (e.g.
     // Actor.fail() with a custom message) — we only fill the blank.
-    const updateResult = await pool.query<{ status: string }>(
-      `
+    const updateResult = await queryWithRetry(
+      () =>
+        pool.query<{ status: string }>(
+          `
       UPDATE runs
       SET status = $1, finished_at = $2, exit_code = $3,
           status_message = COALESCE(status_message, $4),
@@ -664,7 +1004,9 @@ async function processRun(run: RunJob): Promise<void> {
       WHERE id = $5 AND status = 'RUNNING'
       RETURNING status
     `,
-      [status, result.finishedAt, result.exitCode, sanitizeStatusMessage(statusMessage), runId]
+          [status, result.finishedAt, result.exitCode, sanitizeStatusMessage(statusMessage), runId]
+        ),
+      `terminal UPDATE for run ${runId}`
     );
 
     // Peak memory rides a SEPARATE best-effort UPDATE, deliberately NOT
@@ -748,14 +1090,18 @@ async function processRun(run: RunJob): Promise<void> {
     // → kill signal surfaces here as a thrown error → without this
     // guard, the run flips ABORTED → FAILED, hiding the operator
     // intent on the dashboard, in webhooks, and in the runs API.
-    const updateResult = await pool.query<{ status: string }>(
-      `
+    const updateResult = await queryWithRetry(
+      () =>
+        pool.query<{ status: string }>(
+          `
       UPDATE runs
       SET status = 'FAILED', status_message = $1, finished_at = NOW(), modified_at = NOW()
       WHERE id = $2 AND status = 'RUNNING'
       RETURNING status
     `,
-      [sanitizeStatusMessage((err as Error).message), runId]
+          [sanitizeStatusMessage((err as Error).message), runId]
+        ),
+      `failure UPDATE for run ${runId}`
     );
 
     let webhookStatus = 'FAILED';

@@ -28,6 +28,7 @@ import { query, getClient } from '../db/index.js';
 import { encryptProxyPassword } from '../lib/proxy-crypto.js';
 import { appendSearchCondition } from '../db/search.js';
 import { redis } from '../storage/redis.js';
+import { getCachedExecutionConfig } from '../storage/settings.js';
 import { authenticate } from '../auth/middleware.js';
 import {
   getRequestWorkspace,
@@ -1047,8 +1048,14 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       timeoutSecs?: number;
       memoryMbytes?: number;
     } | null;
-    const timeout = parsed.timeout ?? actorDefaults?.timeoutSecs ?? 3600;
-    const memory = parsed.memory ?? actorDefaults?.memoryMbytes ?? 1024;
+    const execDefaults =
+      parsed.timeout === undefined || parsed.memory === undefined
+        ? await getCachedExecutionConfig()
+        : null;
+    const timeout =
+      parsed.timeout ?? actorDefaults?.timeoutSecs ?? execDefaults?.defaultTimeoutSecs ?? 3600;
+    const memory =
+      parsed.memory ?? actorDefaults?.memoryMbytes ?? execDefaults?.defaultMemoryMb ?? 1024;
     // A priority actor always runs as priority — this ORs in, never
     // overrides the per-run flag off, so requesting priority=true on a
     // non-priority actor's run still works too.

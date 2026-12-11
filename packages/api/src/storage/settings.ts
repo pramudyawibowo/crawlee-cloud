@@ -29,22 +29,43 @@ export interface ExecutionSystemSettings {
   apifyCuPrice: number;
 }
 
+const EXECUTION_CACHE_TTL_MS = 15_000;
+let cachedExecution: { value: ExecutionSystemSettings; expiresAt: number } | null = null;
+
+function intEnv(name: string, defaultVal: number): number {
+  const raw = process.env[name];
+  if (!raw) return defaultVal;
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : defaultVal;
+}
+
 /**
  * Retrieve a JSON setting from system_settings table, with fallback to default value.
  */
 export async function getSystemSetting<T>(key: string, fallback: T): Promise<T> {
   try {
+    if (!pool || typeof pool.query !== 'function') {
+      return fallback;
+    }
+
     const result = await pool.query<{ value: T }>(
       'SELECT value FROM system_settings WHERE key = $1',
       [key]
     );
 
     const row = result?.rows?.[0];
-    if (row && row.value !== undefined && row.value !== null) {
+    if (row && row.value !== undefined && row.value !== null && typeof row.value === 'object') {
       return { ...fallback, ...row.value };
     }
   } catch (err) {
-    console.warn(`[Settings] Failed to load setting "${key}" from database, using fallback:`, err);
+    // Unit tests that mock `../db/index.js` with only `query` (not `pool`) throw
+    // synchronously when reading the `pool` binding — fall back quietly there.
+    if (!(err instanceof Error && err.message.includes('No "pool" export'))) {
+      console.warn(
+        `[Settings] Failed to load setting "${key}" from database, using fallback:`,
+        err
+      );
+    }
   }
 
   return fallback;
@@ -63,6 +84,13 @@ export async function setSystemSetting<T>(key: string, value: T, userId?: string
          updated_by = EXCLUDED.updated_by`,
     [key, JSON.stringify(value), userId || null]
   );
+
+  if (key === 'system.execution') {
+    cachedExecution = {
+      value: value as unknown as ExecutionSystemSettings,
+      expiresAt: Date.now() + EXECUTION_CACHE_TTL_MS,
+    };
+  }
 }
 
 /**
@@ -91,11 +119,30 @@ export async function getEffectiveOidcConfig(): Promise<OidcSystemSettings> {
  */
 export async function getEffectiveExecutionConfig(): Promise<ExecutionSystemSettings> {
   const envDefault: ExecutionSystemSettings = {
-    maxConcurrentRuns: parseInt(process.env.MAX_CONCURRENT_RUNS || '10', 10),
-    defaultMemoryMb: parseInt(process.env.DEFAULT_MEMORY_MB || '1024', 10),
-    defaultTimeoutSecs: parseInt(process.env.DEFAULT_TIMEOUT_SECS || '3600', 10),
+    maxConcurrentRuns: intEnv('MAX_CONCURRENT_RUNS', 10),
+    defaultMemoryMb: intEnv('DEFAULT_MEMORY_MB', 1024),
+    defaultTimeoutSecs: intEnv('DEFAULT_TIMEOUT_SECS', 3600),
     apifyCuPrice: config.apifyCuPrice ?? 0.2,
   };
 
   return getSystemSetting<ExecutionSystemSettings>('system.execution', envDefault);
+}
+
+/**
+ * Cached variant of `getEffectiveExecutionConfig()` for hot paths (e.g.
+ * creating new actor runs / scheduled runs) so every run start does not pay an
+ * extra DB round-trip, while updates via `setSystemSetting` take effect
+ * immediately.
+ */
+export async function getCachedExecutionConfig(): Promise<ExecutionSystemSettings> {
+  if (cachedExecution && cachedExecution.expiresAt > Date.now()) {
+    return cachedExecution.value;
+  }
+  const value = await getEffectiveExecutionConfig();
+  cachedExecution = { value, expiresAt: Date.now() + EXECUTION_CACHE_TTL_MS };
+  return value;
+}
+
+export function clearExecutionConfigCache(): void {
+  cachedExecution = null;
 }

@@ -1,12 +1,18 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import Fastify from 'fastify';
-import { settingsRoutes } from '../src/routes/settings.js';
 
 const mockPoolQuery = vi.fn();
 vi.mock('../src/db/index.js', () => ({
   pool: {
     query: (...args: unknown[]) => mockPoolQuery(...args),
+  },
+}));
+
+const mockRedisPublish = vi.fn().mockResolvedValue(1);
+vi.mock('../src/storage/redis.js', () => ({
+  redis: {
+    publish: (...args: unknown[]) => mockRedisPublish(...args),
   },
 }));
 
@@ -27,6 +33,8 @@ vi.mock('../src/auth/oidc.js', async (importOriginal) => {
   };
 });
 
+import { EXECUTION_SETTINGS_CHANNEL, settingsRoutes } from '../src/routes/settings.js';
+
 describe('System Settings Routes', () => {
   let app: FastifyInstance;
 
@@ -43,6 +51,7 @@ describe('System Settings Routes', () => {
   beforeEach(() => {
     mockUserRole = 'admin';
     mockPoolQuery.mockReset();
+    mockRedisPublish.mockReset().mockResolvedValue(1);
     mockTestOidcDiscovery.mockReset();
   });
 
@@ -190,7 +199,7 @@ describe('System Settings Routes', () => {
   });
 
   describe('PUT /v2/system/settings/execution', () => {
-    it('updates execution defaults', async () => {
+    it('updates execution defaults and broadcasts to runners over Redis', async () => {
       mockPoolQuery.mockResolvedValueOnce({ rows: [] });
 
       const response = await app.inject({
@@ -210,6 +219,15 @@ describe('System Settings Routes', () => {
       expect(json.data.defaultMemoryMb).toBe(2048);
       expect(json.data.defaultTimeoutSecs).toBe(7200);
       expect(json.data.apifyCuPrice).toBe(0.5);
+      expect(mockRedisPublish).toHaveBeenCalledWith(
+        EXECUTION_SETTINGS_CHANNEL,
+        JSON.stringify({
+          maxConcurrentRuns: 20,
+          defaultMemoryMb: 2048,
+          defaultTimeoutSecs: 7200,
+          apifyCuPrice: 0.5,
+        })
+      );
     });
   });
 });
