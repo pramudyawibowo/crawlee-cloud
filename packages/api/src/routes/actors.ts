@@ -10,8 +10,8 @@ import {
   UpdateActorSchema,
   DeleteActorQuerySchema,
   type ActorDefinition,
-} from '../schemas/actors.js';
-import { ListRunsQuerySchema } from '../schemas/runs.js';
+  ListRunsQuerySchema,
+} from '@crawlee-cloud/contract';
 import { listRuns, loadRun, formatRun } from './runs.js';
 import {
   parseRunStartRequest,
@@ -36,12 +36,10 @@ import {
   buildResourceAccessWhere,
 } from '../auth/workspace.js';
 import { recordAuditLog } from '../lib/audit.js';
-import {
-  resolveAccessibleActor,
-  ACTOR_NOT_FOUND,
-  type ActorRow,
-} from '../lib/resolve-actor.js';
+import { resolveAccessibleActor, ACTOR_NOT_FOUND, type ActorRow } from '../lib/resolve-actor.js';
 import { selectRunBuildStamp } from '../lib/builds.js';
+import { authorizeImageInTransaction } from '../lib/image-ownership.js';
+import { parseImageRef } from '../lib/image-policy.js';
 
 /** ActorRow as returned by the queries below, with the owner's username. */
 type ActorRowWithUsername = ActorRow & { username: string | null };
@@ -183,7 +181,8 @@ async function recordBuildIfNew(
   requestedRunOptions: Record<string, unknown> | undefined,
   versionNumber: string | undefined,
   log: (msg: string) => void = () => undefined,
-  actorDefinition?: ActorDefinition
+  actorDefinition?: ActorDefinition,
+  existingClient?: pg.PoolClient
 ): Promise<void> {
   const definitionJson = actorDefinition === undefined ? null : JSON.stringify(actorDefinition);
   // Nothing to record: no image sent, and no version/definition that would
@@ -192,10 +191,16 @@ async function recordBuildIfNew(
     return;
   }
 
-  let client: pg.PoolClient | undefined;
+  let ownedClient: pg.PoolClient | undefined;
+  let client: pg.PoolClient;
   try {
-    client = await getClient();
-    await client.query('BEGIN');
+    if (existingClient) {
+      client = existingClient;
+    } else {
+      ownedClient = await getClient();
+      client = ownedClient;
+      await client.query('BEGIN');
+    }
     // Locks the actor row (an UPDATE takes FOR NO KEY UPDATE), serializing
     // concurrent recordBuildIfNew calls for this actor (see above), and
     // re-writes the requested defaultRunOptions under that lock.
@@ -205,8 +210,9 @@ async function recordBuildIfNew(
       [actorId, requestedRunOptions === undefined ? null : JSON.stringify(requestedRunOptions)]
     );
     const imageName = imageOf(locked.rows[0]?.default_run_options);
+    const imageDigest = imageDigestOf(locked.rows[0]?.default_run_options);
     if (!imageName) {
-      await client.query('COMMIT');
+      if (ownedClient) await ownedClient.query('COMMIT');
       return;
     }
 
@@ -222,9 +228,10 @@ async function recordBuildIfNew(
     const existing = await client.query<{
       id: string;
       image_name: string | null;
+      image_digest: string | null;
       version_id: string | null;
     }>(
-      `SELECT id, image_name, version_id FROM actor_builds
+      `SELECT id, image_name, image_digest, version_id FROM actor_builds
        WHERE actor_id = $1 AND status = 'SUCCEEDED'
        ORDER BY created_at DESC
        LIMIT 1`,
@@ -238,7 +245,13 @@ async function recordBuildIfNew(
       versionNumber === undefined && definitionJson !== null
         ? true
         : (last?.version_id ?? null) === versionId;
-    if (last && last.image_name === imageName && versionMatches) {
+    // A re-push of the same tag with different content (new digest) is a
+    // new build. A write that reports no digest (older CLI, dashboard save
+    // of the same image) can't tell, so it keeps the name-only dedup —
+    // otherwise every dashboard save after a pinned push recorded a
+    // phantom build. (Only the dedup: the pin itself is not carried over.)
+    const digestMatches = imageDigest === null || (last?.image_digest ?? null) === imageDigest;
+    if (last && last.image_name === imageName && digestMatches && versionMatches) {
       if (definitionJson !== null) {
         // Keys missing from the request come from the row itself, or, if it
         // has no definition yet, from its carry-over source.
@@ -253,7 +266,7 @@ async function recordBuildIfNew(
           [last.id, definitionJson, actorId, last.version_id, imageName]
         );
       }
-      await client.query('COMMIT');
+      if (ownedClient) await ownedClient.query('COMMIT');
       return;
     }
 
@@ -265,13 +278,14 @@ async function recordBuildIfNew(
       `WITH src AS (${carryOverSourceSql('$2', '$3', '$4')})
        INSERT INTO actor_builds
          (id, actor_id, version_id, status, image_name, started_at, finished_at, created_at,
-          actor_definition)
+          actor_definition, image_digest)
        VALUES ($1, $2::varchar, $3::varchar, 'SUCCEEDED', $4::text, clock_timestamp(), clock_timestamp(),
          clock_timestamp(),
          CASE WHEN $5::jsonb IS NULL THEN (SELECT actor_definition FROM src)
               ELSE ${definitionWithInheritedKeysSql('(SELECT actor_definition FROM src)', '$5')}
-         END)`,
-      [nanoid(), actorId, versionId, imageName, definitionJson]
+         END,
+         $6::text)`,
+      [nanoid(), actorId, versionId, imageName, definitionJson, imageDigest]
     );
 
     // Bubble the most-recent version up to the actor row so consumers
@@ -283,22 +297,22 @@ async function recordBuildIfNew(
         [versionId, actorId]
       );
     }
-    await client.query('COMMIT');
+    if (ownedClient) await ownedClient.query('COMMIT');
   } catch (err) {
     // A connection whose ROLLBACK failed is destroyed rather than returned
     // to the pool mid-transaction.
     let rollbackError: Error | undefined;
-    if (client) {
-      await client.query('ROLLBACK').catch((e: unknown) => {
+    if (ownedClient) {
+      await ownedClient.query('ROLLBACK').catch((e: unknown) => {
         rollbackError = e as Error;
       });
     }
     log(`recordBuildIfNew failed for ${actorId}: ${(err as Error).message}`);
-    client?.release(rollbackError);
-    client = undefined;
+    ownedClient?.release(rollbackError);
+    ownedClient = undefined;
     throw err;
   } finally {
-    client?.release();
+    ownedClient?.release();
   }
 }
 
@@ -338,6 +352,46 @@ function imageOf(defaultRunOptions: unknown): string | undefined {
   if (!defaultRunOptions || typeof defaultRunOptions !== 'object') return undefined;
   const image = (defaultRunOptions as { image?: unknown }).image;
   return typeof image === 'string' && image.length > 0 ? image : undefined;
+}
+
+/**
+ * Enforce image ownership (src/lib/image-policy.ts) inside an open
+ * transaction for a write that sets `defaultRunOptions.image`. Returns the
+ * error body to send (with the reply status already set) when the caller
+ * may not use the image, or null.
+ */
+async function rejectUnownedImage(
+  client: Awaited<ReturnType<typeof getClient>>,
+  userId: string,
+  defaultRunOptions: unknown,
+  reply: { status: (code: number) => unknown }
+): Promise<{ error: { type: string; message: string } } | null> {
+  const image = imageOf(defaultRunOptions);
+  if (!image) return null;
+  const result = await authorizeImageInTransaction(client, userId, image);
+  if (result.ok) return null;
+  reply.status(result.statusCode);
+  return result.body;
+}
+
+/**
+ * The immutable identity of the image, stored as the build's image_digest:
+ * the digest in the reference itself (`repo@sha256:…`, which is what the
+ * runner pulls), else the reported registry digest, else the local image
+ * ID. Null when none is known (older CLI, or a dashboard edit).
+ */
+function imageDigestOf(defaultRunOptions: unknown): string | null {
+  if (!defaultRunOptions || typeof defaultRunOptions !== 'object') return null;
+  const { image, imageDigest, imageId } = defaultRunOptions as {
+    image?: unknown;
+    imageDigest?: unknown;
+    imageId?: unknown;
+  };
+  const pinned = typeof image === 'string' ? parseImageRef(image)?.digest : undefined;
+  if (pinned) return pinned;
+  if (typeof imageDigest === 'string' && imageDigest) return imageDigest;
+  if (typeof imageId === 'string' && imageId) return imageId;
+  return null;
 }
 
 // actorDefinition is stored on a build row, and builds only exist for actors
@@ -484,31 +538,55 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
     const encryptIfSet = (v: string | null | undefined): string | null | undefined =>
       v === undefined ? undefined : v === null ? null : encryptProxyPassword(v);
 
-    // Check if actor with this name already exists in this workspace
-    let existingQuery = '';
-    let existingParams: unknown[] = [];
-    if (ws.orgId) {
-      existingQuery = 'SELECT * FROM actors WHERE name = $1 AND org_id = $2';
-      existingParams = [name, ws.orgId];
-    } else {
-      existingQuery = 'SELECT * FROM actors WHERE name = $1 AND org_id IS NULL AND user_id = $2';
-      existingParams = [name, request.user!.id];
-    }
-    const existing = await query<ActorRow>(existingQuery, existingParams);
+    const client = await getClient();
+    let releaseError: Error | undefined;
+    let committedActor:
+      | {
+          id: string;
+          row: ActorRowWithUsername;
+          created: boolean;
+          effectiveRunOptions?: Record<string, unknown> | null;
+        }
+      | undefined;
+    try {
+      await client.query('BEGIN');
 
-    if (
-      actorDefinition !== undefined &&
-      !imageOf(defaultRunOptions ?? existing.rows[0]?.default_run_options)
-    ) {
-      reply.status(400);
-      return DEFINITION_REQUIRES_IMAGE;
-    }
+      const imageDenied = await rejectUnownedImage(
+        client,
+        request.user!.id,
+        defaultRunOptions,
+        reply
+      );
+      if (imageDenied) {
+        await client.query('ROLLBACK');
+        return imageDenied;
+      }
 
-    if (existing.rows[0]) {
-      // Update existing actor
-      const proxyParam = encryptIfSet(proxyPassword);
-      const result = await query<ActorRowWithUsername>(
-        `
+      // Check if actor with this name already exists in this workspace
+      const existing = ws.orgId
+        ? await client.query<ActorRow>('SELECT * FROM actors WHERE name = $1 AND org_id = $2', [
+            name,
+            ws.orgId,
+          ])
+        : await client.query<ActorRow>(
+            'SELECT * FROM actors WHERE name = $1 AND org_id IS NULL AND user_id = $2',
+            [name, request.user!.id]
+          );
+
+      if (
+        actorDefinition !== undefined &&
+        !imageOf(defaultRunOptions ?? existing.rows[0]?.default_run_options)
+      ) {
+        await client.query('ROLLBACK');
+        reply.status(400);
+        return DEFINITION_REQUIRES_IMAGE;
+      }
+
+      if (existing.rows[0]) {
+        // Update existing actor (workspace ownership already verified in SELECT)
+        const proxyParam = encryptIfSet(proxyPassword);
+        const result = await client.query<ActorRowWithUsername>(
+          `
         UPDATE actors
         SET title = $1, description = $2, default_run_options = $3,
             max_retries = $4, retry_delay_secs = $5,
@@ -516,66 +594,87 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
         WHERE id = $8
         ${RETURNING_WITH_USERNAME}
       `,
-        [
-          title ?? existing.rows[0].title,
-          description ?? existing.rows[0].description,
-          defaultRunOptions
-            ? JSON.stringify(defaultRunOptions)
-            : existing.rows[0].default_run_options,
-          maxRetries ?? existing.rows[0].max_retries,
-          retryDelaySecs ?? existing.rows[0].retry_delay_secs,
-          priority ?? existing.rows[0].priority,
-          proxyParam === undefined ? existing.rows[0].proxy_password_encrypted : proxyParam,
-          existing.rows[0].id,
-        ]
-      );
-
-      // Record the deploy if the CLI sent a new image reference.
-      const effectiveRunOptions = defaultRunOptions ?? existing.rows[0].default_run_options;
-      await recordBuildIfNew(
-        result.rows[0]!.id,
-        defaultRunOptions,
-        version,
-        (m) => fastify.log.warn(m),
-        actorDefinition
-      );
-      await notifyActorImageUpdated(effectiveRunOptions, (m) => fastify.log.warn(m));
-      return { data: formatActor(result.rows[0]!) };
-    }
-
-    // Create new actor with workspace ownership
-    const id = nanoid();
-    const result = await query<ActorRowWithUsername>(
-      `
+          [
+            title ?? existing.rows[0].title,
+            description ?? existing.rows[0].description,
+            defaultRunOptions
+              ? JSON.stringify(defaultRunOptions)
+              : existing.rows[0].default_run_options,
+            maxRetries ?? existing.rows[0].max_retries,
+            retryDelaySecs ?? existing.rows[0].retry_delay_secs,
+            priority ?? existing.rows[0].priority,
+            proxyParam === undefined ? existing.rows[0].proxy_password_encrypted : proxyParam,
+            existing.rows[0].id,
+          ]
+        );
+        // Record the deploy if the CLI sent a new image reference.
+        const effectiveRunOptions = defaultRunOptions ?? existing.rows[0].default_run_options;
+        await recordBuildIfNew(
+          result.rows[0]!.id,
+          defaultRunOptions,
+          version,
+          (m) => fastify.log.warn(m),
+          actorDefinition,
+          client
+        );
+        await client.query('COMMIT');
+        committedActor = {
+          id: result.rows[0]!.id,
+          row: result.rows[0]!,
+          created: false,
+          effectiveRunOptions,
+        };
+      } else {
+        // Create new actor with workspace ownership
+        const id = nanoid();
+        const result = await client.query<ActorRowWithUsername>(
+          `
       INSERT INTO actors (id, name, user_id, title, description, default_run_options, max_retries, retry_delay_secs, priority, proxy_password_encrypted, org_id)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
       ${RETURNING_WITH_USERNAME}
     `,
-      [
-        id,
-        name,
-        request.user!.id,
-        title ?? null,
-        description ?? null,
-        defaultRunOptions ? JSON.stringify(defaultRunOptions) : null,
-        maxRetries ?? 0,
-        retryDelaySecs ?? 60,
-        priority ?? false,
-        encryptIfSet(proxyPassword) ?? null,
-        ws.orgId || null,
-      ]
-    );
+          [
+            id,
+            name,
+            request.user!.id,
+            title ?? null,
+            description ?? null,
+            defaultRunOptions ? JSON.stringify(defaultRunOptions) : null,
+            maxRetries ?? 0,
+            retryDelaySecs ?? 60,
+            priority ?? false,
+            encryptIfSet(proxyPassword) ?? null,
+            ws.orgId || null,
+          ]
+        );
+        await recordBuildIfNew(
+          id,
+          defaultRunOptions,
+          version,
+          (m) => fastify.log.warn(m),
+          actorDefinition,
+          client
+        );
+        await client.query('COMMIT');
+        committedActor = {
+          id,
+          row: result.rows[0]!,
+          created: true,
+          effectiveRunOptions: defaultRunOptions,
+        };
+      }
+    } catch (err) {
+      await client.query('ROLLBACK').catch((e: unknown) => {
+        releaseError = e as Error;
+      });
+      throw err;
+    } finally {
+      client.release(releaseError);
+    }
 
-    await recordBuildIfNew(
-      id,
-      defaultRunOptions,
-      version,
-      (m) => fastify.log.warn(m),
-      actorDefinition
-    );
-    await notifyActorImageUpdated(defaultRunOptions, (m) => fastify.log.warn(m));
-    reply.status(201);
-    return { data: formatActor(result.rows[0]!) };
+    await notifyActorImageUpdated(committedActor.effectiveRunOptions, (m) => fastify.log.warn(m));
+    if (committedActor.created) reply.status(201);
+    return { data: formatActor(committedActor.row) };
   });
 
   /**
@@ -623,72 +722,117 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       return ACTOR_NOT_FOUND;
     }
 
-    if (updates.actorDefinition !== undefined) {
-      // A defaultRunOptions in the body replaces the stored one wholesale,
-      // so its image (or lack of one) is what counts.
-      const image = imageOf(updates.defaultRunOptions ?? current.default_run_options);
-      if (!image) {
-        reply.status(400);
-        return DEFINITION_REQUIRES_IMAGE;
-      }
-    }
+    const client = await getClient();
+    let releaseError: Error | undefined;
+    let updatedActor: ActorRow;
+    try {
+      await client.query('BEGIN');
 
-    const setClauses: string[] = ['modified_at = NOW()'];
-    const values: unknown[] = [];
-    let paramIndex = 1;
-
-    if (updates.name !== undefined) {
-      setClauses.push(`name = $${paramIndex++}`);
-      values.push(updates.name);
-    }
-    if (updates.title !== undefined) {
-      setClauses.push(`title = $${paramIndex++}`);
-      values.push(updates.title);
-    }
-    if (updates.description !== undefined) {
-      setClauses.push(`description = $${paramIndex++}`);
-      values.push(updates.description);
-    }
-    if (updates.defaultRunOptions !== undefined) {
-      setClauses.push(`default_run_options = $${paramIndex++}`);
-      values.push(JSON.stringify(updates.defaultRunOptions));
-    }
-    if (updates.maxRetries !== undefined) {
-      setClauses.push(`max_retries = $${paramIndex++}`);
-      values.push(updates.maxRetries);
-    }
-    if (updates.retryDelaySecs !== undefined) {
-      setClauses.push(`retry_delay_secs = $${paramIndex++}`);
-      values.push(updates.retryDelaySecs);
-    }
-    if (updates.priority !== undefined) {
-      setClauses.push(`priority = $${paramIndex++}`);
-      values.push(updates.priority);
-    }
-    if (updates.proxyPassword !== undefined) {
-      setClauses.push(`proxy_password_encrypted = $${paramIndex++}`);
-      values.push(
-        updates.proxyPassword === null ? null : encryptProxyPassword(updates.proxyPassword)
+      const imageDenied = await rejectUnownedImage(
+        client,
+        request.user!.id,
+        updates.defaultRunOptions,
+        reply
       );
-    }
+      if (imageDenied) {
+        await client.query('ROLLBACK');
+        return imageDenied;
+      }
 
-    values.push(current.id);
-    const actorIdParam = paramIndex++;
-    const accessWhere = buildResourceAccessWhere(request.user!.id, isAdmin, values);
+      if (updates.actorDefinition !== undefined) {
+        // A defaultRunOptions in the body replaces the stored one wholesale,
+        // so its image (or lack of one) is what counts.
+        const image = imageOf(updates.defaultRunOptions ?? current.default_run_options);
+        if (!image) {
+          await client.query('ROLLBACK');
+          reply.status(400);
+          return DEFINITION_REQUIRES_IMAGE;
+        }
+      }
 
-    const result = await query<ActorRow>(
-      `
+      const setClauses: string[] = ['modified_at = clock_timestamp()'];
+      const values: unknown[] = [];
+      let paramIndex = 1;
+
+      if (updates.name !== undefined) {
+        setClauses.push(`name = $${paramIndex++}`);
+        values.push(updates.name);
+      }
+      if (updates.title !== undefined) {
+        setClauses.push(`title = $${paramIndex++}`);
+        values.push(updates.title);
+      }
+      if (updates.description !== undefined) {
+        setClauses.push(`description = $${paramIndex++}`);
+        values.push(updates.description);
+      }
+      if (updates.defaultRunOptions !== undefined) {
+        setClauses.push(`default_run_options = $${paramIndex++}`);
+        values.push(JSON.stringify(updates.defaultRunOptions));
+      }
+      if (updates.maxRetries !== undefined) {
+        setClauses.push(`max_retries = $${paramIndex++}`);
+        values.push(updates.maxRetries);
+      }
+      if (updates.retryDelaySecs !== undefined) {
+        setClauses.push(`retry_delay_secs = $${paramIndex++}`);
+        values.push(updates.retryDelaySecs);
+      }
+      if (updates.priority !== undefined) {
+        setClauses.push(`priority = $${paramIndex++}`);
+        values.push(updates.priority);
+      }
+      if (updates.proxyPassword !== undefined) {
+        setClauses.push(`proxy_password_encrypted = $${paramIndex++}`);
+        values.push(
+          updates.proxyPassword === null ? null : encryptProxyPassword(updates.proxyPassword)
+        );
+      }
+
+      values.push(current.id);
+      const actorIdParam = paramIndex++;
+      const accessWhere = buildResourceAccessWhere(request.user!.id, isAdmin, values);
+
+      const result = await client.query<ActorRow>(
+        `
       UPDATE actors SET ${setClauses.join(', ')}
       WHERE id = $${actorIdParam} AND ${accessWhere}
       RETURNING *
     `,
-      values
-    );
+        values
+      );
 
-    // Deleted between the lookup and the update.
-    if (!result.rows[0]) {
-      reply.status(404);
-      return ACTOR_NOT_FOUND;
+      // Deleted between the lookup and the update.
+      if (!result.rows[0]) {
+        await client.query('ROLLBACK');
+        reply.status(404);
+        return ACTOR_NOT_FOUND;
+      }
+
+      if (
+        updates.defaultRunOptions !== undefined ||
+        updates.version !== undefined ||
+        updates.actorDefinition !== undefined
+      ) {
+        await recordBuildIfNew(
+          result.rows[0].id,
+          updates.defaultRunOptions,
+          updates.version,
+          (m) => fastify.log.warn(m),
+          updates.actorDefinition,
+          client
+        );
+      }
+
+      await client.query('COMMIT');
+      updatedActor = result.rows[0];
+    } catch (err) {
+      await client.query('ROLLBACK').catch((e: unknown) => {
+        releaseError = e as Error;
+      });
+      throw err;
+    } finally {
+      client.release(releaseError);
     }
 
     if (
@@ -696,26 +840,19 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       updates.version !== undefined ||
       updates.actorDefinition !== undefined
     ) {
-      const effectiveRunOptions = updates.defaultRunOptions ?? result.rows[0].default_run_options;
-      await recordBuildIfNew(
-        result.rows[0].id,
-        updates.defaultRunOptions,
-        updates.version,
-        (m) => fastify.log.warn(m),
-        updates.actorDefinition
-      );
+      const effectiveRunOptions = updates.defaultRunOptions ?? updatedActor.default_run_options;
       await notifyActorImageUpdated(effectiveRunOptions, (m) => fastify.log.warn(m));
     }
 
     void recordAuditLog(request, {
       action: 'actor.update',
       resourceType: 'actor',
-      resourceId: result.rows[0].id,
-      orgId: result.rows[0].org_id ?? null,
-      metadata: { name: result.rows[0].name },
+      resourceId: updatedActor.id,
+      orgId: updatedActor.org_id ?? null,
+      metadata: { name: updatedActor.name },
     });
 
-    return { data: formatActor({ ...result.rows[0], username: current.username }) };
+    return { data: formatActor({ ...updatedActor, username: current.username }) };
   });
 
   /**
@@ -1134,6 +1271,19 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
   });
 };
 
+/**
+ * default_run_options as returned to clients: without the image pin
+ * (imageDigest / imageId). Write-only on purpose — clients (pre-digest
+ * `crc push`, the dashboard) send the fetched options back as the base of
+ * their next write, and an echoed pin would keep runs on the previous build
+ * after the tag moved. The pin is shown on the build (imageDigest) instead.
+ */
+function publicRunOptions(options: unknown): unknown {
+  if (!options || typeof options !== 'object') return options;
+  const { imageDigest: _digest, imageId: _id, ...rest } = options as Record<string, unknown>;
+  return rest;
+}
+
 function formatActor(row: ActorRowWithUsername) {
   return {
     id: row.id,
@@ -1143,7 +1293,7 @@ function formatActor(row: ActorRowWithUsername) {
     userId: row.user_id,
     title: row.title,
     description: row.description,
-    defaultRunOptions: row.default_run_options,
+    defaultRunOptions: publicRunOptions(row.default_run_options),
     maxRetries: row.max_retries,
     retryDelaySecs: row.retry_delay_secs,
     priority: row.priority,

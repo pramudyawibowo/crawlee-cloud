@@ -2,9 +2,16 @@
  * Webhook routes - CRUD endpoints for managing webhooks and viewing delivery history.
  */
 
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import { nanoid } from 'nanoid';
-import { CreateWebhookSchema, UpdateWebhookSchema } from '../schemas/webhooks.js';
+import type { z } from 'zod';
+import {
+  CreateWebhookSchema,
+  UpdateWebhookSchema,
+  TERMINAL_RUN_STATUSES,
+  type RunStatus,
+} from '@crawlee-cloud/contract';
+import { resolveAccessibleActor, ACTOR_NOT_FOUND } from '../lib/resolve-actor.js';
 import { query } from '../db/index.js';
 import { appendSearchCondition } from '../db/search.js';
 import { authenticate } from '../auth/middleware.js';
@@ -16,6 +23,8 @@ import {
   buildResourceAccessWhere,
 } from '../auth/workspace.js';
 import { recordAuditLog } from '../lib/audit.js';
+import { parsePrivateAllowlist, publicErrorMessage, safeRequest } from '../lib/safe-http.js';
+import { config } from '../config.js';
 
 /**
  * Redaction + length cap for the rendered webhook body before persisting
@@ -92,31 +101,174 @@ interface DeliveryRow {
   finished_at: Date | null;
 }
 
+type WebhookBody = Partial<z.infer<typeof CreateWebhookSchema>>;
+
+/**
+ * Where a webhook applies, from Apify's `condition` (or the legacy top-level
+ * `actorId`). Before, `condition` was stripped by Zod and the row was stored
+ * unscoped, so it fired for every run of the user (#149).
+ *   condition.actorId    -> actor_id (resolved like actor routes: id, name, username~name)
+ *   condition.actorRunId -> run_id, as per-run webhooks from run start are stored
+ *   condition.actorTaskId-> 400: tasks don't exist here
+ *   condition: null / actorId: null -> global (clears the scope on update)
+ * The legacy `actorId` goes through the same resolver, so it gets the same
+ * ownership check and name resolution. Sent together with
+ * `condition.actorId` (a GET -> PUT round trip does), both must name the
+ * same actor.
+ * Sends the error reply and returns null when the scope is invalid.
+ */
+async function resolveWebhookScope(
+  data: WebhookBody,
+  userId: string,
+  isAdmin: boolean,
+  reply: FastifyReply,
+  allowRun: boolean
+): Promise<{ actorId?: string | null; runId?: string | null } | null> {
+  const resolveActorId = async (ref: string): Promise<string | null> => {
+    const actor = await resolveAccessibleActor(ref, userId, isAdmin);
+    if (!actor) reply.status(404).send(ACTOR_NOT_FOUND);
+    return actor?.id ?? null;
+  };
+
+  const condition = data.condition;
+  if (condition === undefined || condition === null) {
+    if (typeof data.actorId === 'string') {
+      const actorId = await resolveActorId(data.actorId);
+      return actorId ? { actorId, runId: null } : null;
+    }
+    // Explicit null (either field) clears the scope; absent leaves it alone.
+    return condition === null || data.actorId === null ? { actorId: null, runId: null } : {};
+  }
+  if (condition.actorTaskId !== undefined) {
+    reply.status(400).send({
+      error: {
+        type: 'invalid-request',
+        message: 'Actor tasks are not supported; use condition.actorId or condition.actorRunId',
+      },
+    });
+    return null;
+  }
+  if (condition.actorId !== undefined) {
+    const actorId = await resolveActorId(condition.actorId);
+    if (!actorId) return null;
+    if (typeof data.actorId === 'string') {
+      const legacyId = await resolveActorId(data.actorId);
+      if (!legacyId) return null;
+      if (legacyId !== actorId) {
+        reply.status(400).send({
+          error: {
+            type: 'invalid-request',
+            message: 'actorId and condition.actorId name different actors; send one of them',
+          },
+        });
+        return null;
+      }
+    }
+    return { actorId, runId: null };
+  }
+  if (!allowRun) {
+    reply.status(400).send({
+      error: {
+        type: 'invalid-request',
+        message: 'A webhook cannot be moved to a run; create a new one with condition.actorRunId',
+      },
+    });
+    return null;
+  }
+  const runParams: unknown[] = [condition.actorRunId];
+  const runAccess = buildResourceAccessWhere(userId, isAdmin, runParams);
+  const run = await query<{ id: string; status: RunStatus }>(
+    `SELECT id, status FROM runs WHERE id = $1 AND ${runAccess}`,
+    runParams
+  );
+  if (!run.rows[0]) {
+    reply.status(404).send({ error: { type: 'record-not-found', message: 'Run not found' } });
+    return null;
+  }
+  // The runner fires run webhooks once, when the run ends. A webhook for a
+  // run that already ended would be accepted and never fire.
+  if (TERMINAL_RUN_STATUSES.includes(run.rows[0].status)) {
+    reply.status(400).send({
+      error: {
+        type: 'invalid-request',
+        message: `Run ${run.rows[0].id} has already finished (${run.rows[0].status}); its webhooks would never fire`,
+      },
+    });
+    return null;
+  }
+  return { actorId: null, runId: run.rows[0].id };
+}
+
+/**
+ * `headers`, or Apify's `headersTemplate` (a JSON-string object) when
+ * `headers` is absent. `null` (what GET returns when there are none) clears
+ * them; absent leaves them alone. Sends a 400 and returns false when the
+ * template doesn't parse.
+ */
+function resolveHeaders(
+  data: WebhookBody,
+  reply: FastifyReply
+): Record<string, string> | null | undefined | false {
+  if (data.headers !== undefined) return data.headers;
+  if (data.headersTemplate === undefined || data.headersTemplate === null) {
+    return data.headersTemplate;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data.headersTemplate);
+  } catch {
+    parsed = undefined;
+  }
+  const valid =
+    parsed !== null &&
+    typeof parsed === 'object' &&
+    !Array.isArray(parsed) &&
+    Object.values(parsed).every((v) => typeof v === 'string');
+  if (!valid) {
+    reply.status(400).send({
+      error: {
+        type: 'validation_error',
+        message: 'headersTemplate must be a JSON object with string values',
+      },
+    });
+    return false;
+  }
+  return parsed as Record<string, string>;
+}
+
 export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('preHandler', authenticate);
 
   /**
    * POST /v2/webhooks - Create webhook
    */
-  fastify.post<{
-    Body: {
-      eventTypes: string[];
-      requestUrl: string;
-      payloadTemplate?: string;
-      actorId?: string;
-      headers?: Record<string, string>;
-      description?: string;
-      isEnabled?: boolean;
-    };
-  }>('/webhooks', async (request, reply) => {
+  fastify.post<{ Body: WebhookBody }>('/webhooks', async (request, reply) => {
     const data = CreateWebhookSchema.parse(request.body);
     const ws = await getRequestWorkspace(request);
     await requireWorkspaceRole(request, ws.orgId, 'member');
 
+    const isAdmin = request.user?.role === 'admin';
+    const scope = await resolveWebhookScope(data, request.user!.id, isAdmin, reply, true);
+    if (!scope) return reply;
+    // A run token (Actor.addWebhook) may only add a webhook for its own run.
+    const tokenRunId = request.user!.runId;
+    if (tokenRunId && scope.runId !== tokenRunId) {
+      reply.status(403);
+      return {
+        error: {
+          type: 'insufficient-permissions',
+          message:
+            'A run-scoped token can only add a webhook for its own run (condition.actorRunId)',
+        },
+      };
+    }
+    const headers = resolveHeaders(data, reply);
+    if (headers === false) return reply;
+
     const id = nanoid();
     const result = await query<WebhookRow>(
-      `INSERT INTO webhooks (id, user_id, org_id, event_types, request_url, payload_template, actor_id, headers, description, is_enabled)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `INSERT INTO webhooks (id, user_id, org_id, event_types, request_url, payload_template, actor_id, run_id, headers, description, is_enabled)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        RETURNING *`,
       [
         id,
@@ -125,8 +277,9 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
         data.eventTypes,
         data.requestUrl,
         data.payloadTemplate ?? null,
-        data.actorId ?? null,
-        data.headers ? JSON.stringify(data.headers) : null,
+        scope.actorId ?? null,
+        scope.runId ?? null,
+        headers ? JSON.stringify(headers) : null,
         data.description ?? null,
         data.isEnabled ?? true,
       ]
@@ -280,19 +433,36 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
    */
   fastify.put<{
     Params: { webhookId: string };
-    Body: {
-      eventTypes?: string[];
-      requestUrl?: string;
-      payloadTemplate?: string;
-      actorId?: string;
-      headers?: Record<string, string>;
-      description?: string;
-      isEnabled?: boolean;
-    };
+    Body: WebhookBody;
   }>('/webhooks/:webhookId', async (request, reply) => {
     const { webhookId } = request.params;
     const updates = UpdateWebhookSchema.parse(request.body);
     const isAdmin = request.user?.role === 'admin';
+
+    // Per-run webhooks are readable (GET) but immutable: say so instead of
+    // the 404 the guarded UPDATE below would produce.
+    const existing = await query<{ run_id: string | null }>(
+      'SELECT run_id FROM webhooks WHERE id = $1 AND user_id = $2',
+      [webhookId, request.user!.id]
+    );
+    if (!existing.rows[0]) {
+      reply.status(404);
+      return { error: { type: 'record-not-found', message: 'Webhook not found' } };
+    }
+    if (existing.rows[0].run_id !== null) {
+      reply.status(400);
+      return {
+        error: {
+          type: 'invalid-request',
+          message: 'Per-run webhooks cannot be updated; delete it and create a new one',
+        },
+      };
+    }
+
+    const scope = await resolveWebhookScope(updates, request.user!.id, isAdmin, reply, false);
+    if (!scope) return reply;
+    const headers = resolveHeaders(updates, reply);
+    if (headers === false) return reply;
 
     const setClauses: string[] = ['modified_at = NOW()'];
     const values: unknown[] = [];
@@ -310,13 +480,14 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
       setClauses.push(`payload_template = $${paramIndex++}`);
       values.push(updates.payloadTemplate);
     }
-    if (updates.actorId !== undefined) {
+    if (scope.actorId !== undefined) {
       setClauses.push(`actor_id = $${paramIndex++}`);
-      values.push(updates.actorId);
+      values.push(scope.actorId);
     }
-    if (updates.headers !== undefined) {
+    if (headers !== undefined) {
       setClauses.push(`headers = $${paramIndex++}`);
-      values.push(JSON.stringify(updates.headers));
+      // SQL NULL, not the JSONB literal `null`, when clearing.
+      values.push(headers === null ? null : JSON.stringify(headers));
     }
     if (updates.description !== undefined) {
       setClauses.push(`description = $${paramIndex++}`);
@@ -331,6 +502,11 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
     const webhookIdParam = paramIndex++;
     const accessWhere = buildResourceAccessWhere(request.user!.id, isAdmin, values);
 
+    // `run_id IS NULL` keeps per-run webhooks immutable (they would race
+    // with delivery if mutated). The pre-check above already answers 400 for
+    // them; this guard only matters if the row changes in between, and then
+    // falls through to the 404 below. (DELETE allows per-run rows on purpose
+    // — see comment below.)
     const result = await query<WebhookRow>(
       `UPDATE webhooks SET ${setClauses.join(', ')}
        WHERE id = $${webhookIdParam} AND ${accessWhere}
@@ -368,7 +544,11 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
         return { error: { type: 'record-not-found', message: 'Webhook not found' } };
       }
 
-      void recordAuditLog(request, { action: 'webhook.delete', resourceType: 'webhook', resourceId: webhookId });
+      void recordAuditLog(request, {
+        action: 'webhook.delete',
+        resourceType: 'webhook',
+        resourceId: webhookId,
+      });
       reply.status(204);
     }
   );
@@ -568,45 +748,6 @@ export function buildWebhookPayload(
 }
 
 /**
- * Same private-URL guard the runner uses for production deliveries — kept
- * inline because it's small and tied to the test endpoint's threat model.
- * Blocks loopback, link-local / cloud metadata, and RFC 1918 ranges.
- * KEEP IN SYNC with `isPrivateUrl` in `packages/runner/src/queue.ts`.
- * Exported for tests only.
- */
-export function isPrivateUrl(urlString: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(urlString);
-  } catch {
-    return true;
-  }
-  const hostname = parsed.hostname;
-  // URL.hostname keeps the brackets around IPv6 literals ('[::1]'), so
-  // both forms must be matched or IPv6-loopback URLs bypass the guard.
-  if (
-    hostname === 'localhost' ||
-    hostname === '127.0.0.1' ||
-    hostname === '::1' ||
-    hostname === '[::1]'
-  ) {
-    return true;
-  }
-  if (hostname.startsWith('169.254.')) return true;
-  const parts = hostname.split('.').map(Number);
-  if (parts.length === 4 && parts.every((p) => !isNaN(p))) {
-    const [a, b] = parts as [number, number, number, number];
-    // 127.0.0.0/8 loopback
-    if (a === 127) return true;
-    if (a === 10) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (parts.every((p) => p === 0)) return true;
-  }
-  return false;
-}
-
-/**
  * One-shot synthetic delivery. Mirrors the runner's production payload
  * shape so receivers don't need a different parser, but adds `test: true`
  * and sentinel run IDs so the receiver can no-op side effects if it wants.
@@ -627,19 +768,6 @@ async function deliverTestWebhook(
     [deliveryId, webhook.id, eventType]
   );
   const initial = baseInsert.rows[0]!;
-
-  if (isPrivateUrl(webhook.request_url)) {
-    const failed = await query<DeliveryRow>(
-      `UPDATE webhook_deliveries
-       SET status = 'FAILED', attempt_count = 1,
-           response_body = 'Webhook URL targets a private/internal network address',
-           finished_at = NOW()
-       WHERE id = $1
-       RETURNING *`,
-      [deliveryId]
-    );
-    return failed.rows[0] ?? initial;
-  }
 
   // Derive `status` from the eventType so the synthetic run mirrors what
   // production would produce for a real run reaching this state. Production
@@ -707,18 +835,26 @@ async function deliverTestWebhook(
   let responseBody = '';
   let ok = false;
 
+  // SSRF-safe dispatch — the same client (byte-identical copy) the runner
+  // uses for production deliveries: resolves + pins the receiver address,
+  // re-checks every redirect hop, caps the body at
+  // RESPONSE_BODY_STORAGE_CAP. On failure only a fixed, detail-free message
+  // is stored: raw socket/DNS errors can name internal hosts and ports, and
+  // response_body is shown in the dashboard.
   try {
-    const response = await fetch(webhook.request_url, {
+    const response = await safeRequest(webhook.request_url, {
       method: 'POST',
       headers,
       body: rawBody,
-      signal: AbortSignal.timeout(10_000),
+      timeoutMs: 10_000,
+      allowPrivate: parsePrivateAllowlist(config.webhookAllowPrivateCidrs),
     });
     responseStatus = response.status;
-    responseBody = (await response.text().catch(() => '')).slice(0, 1024);
+    // Internal receivers (private allowlist): don't echo their body back.
+    responseBody = response.privateTarget ? '' : response.body;
     ok = response.ok;
   } catch (err) {
-    responseBody = (err as Error).message.slice(0, 1024);
+    responseBody = publicErrorMessage(err);
   }
 
   const finalStatus = ok ? 'DELIVERED' : 'FAILED';
@@ -747,7 +883,16 @@ function formatWebhook(row: WebhookRow) {
     // debugging delivery can see which run a webhook belongs to without
     // hitting the database directly. Always null for admin webhooks.
     runId: row.run_id,
+    // Apify shape of the same scope; null for a global webhook (a Crawlee
+    // Cloud extension: Apify always has a condition).
+    condition: row.run_id
+      ? { actorRunId: row.run_id }
+      : row.actor_id
+        ? { actorId: row.actor_id }
+        : null,
+    isAdHoc: row.run_id !== null,
     headers: row.headers,
+    headersTemplate: row.headers ? JSON.stringify(row.headers) : null,
     description: row.description,
     isEnabled: row.is_enabled,
     createdAt: row.created_at,
@@ -767,8 +912,8 @@ function formatDelivery(row: DeliveryRow) {
     nextRetryAt: row.next_retry_at,
     // The actual JSON body sent to the receiver on the latest attempt.
     // NULL for legacy rows (pre-migration) and for deliveries that failed
-    // before the body was rendered (e.g., template rendering threw, or the
-    // private-URL guard fired before render). Surfaced verbatim — receivers
+    // before the body was rendered (e.g., template rendering threw).
+    // Surfaced verbatim — receivers
     // and operators need to see the exact bytes for debugging.
     requestBody: row.request_body,
     responseStatus: row.response_status,

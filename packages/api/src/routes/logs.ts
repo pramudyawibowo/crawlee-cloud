@@ -10,7 +10,7 @@ import { redis } from '../storage/redis.js';
 import { query } from '../db/index.js';
 import { authenticate } from '../auth/middleware.js';
 import { buildResourceAccessWhere } from '../auth/workspace.js';
-import { zBoolQuery } from '../schemas/common.js';
+import { zBoolQuery } from '@crawlee-cloud/contract';
 
 export const logsRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('preHandler', authenticate);
@@ -257,10 +257,7 @@ export const logsRoutes: FastifyPluginAsync = async (fastify) => {
 
       try {
         await sub.subscribe(key);
-        const [total, rawItems] = await Promise.all([
-          redis.llen(key),
-          redis.lrange(key, -500, -1),
-        ]);
+        const [total, rawItems] = await Promise.all([redis.llen(key), redis.lrange(key, -500, -1)]);
         const items = rawItems.map((raw) => {
           try {
             return JSON.parse(raw) as { timestamp: string; level: string; message: string };

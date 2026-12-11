@@ -173,6 +173,17 @@ export function getCloudInitScript(
   // *name*), and the scaler — which looks up heartbeats by droplet id —
   // never matches it, so every runner is marked dead and reaped. The api
   // also matches by name as a fallback, so this curl failing isn't fatal.
+  // One env-file line per list: the lists also accept newline separators,
+  // and a second physical line would be lost (the runner would see only
+  // the first prefix and decide differently from the API).
+  const envFileList = (value: string | undefined): string =>
+    (value ?? '')
+      .split(/[\s,]+/)
+      .filter(Boolean)
+      .join(',');
+  // The image-ownership and webhook settings must match the API's, or a
+  // scaled runner decides differently (e.g. treats an allowlisted public
+  // image as claimable and records the first user as its owner).
   const envFileBlock = `# Configure runner
 cat > /etc/crawlee-runner.env << 'ENVEOF'
 DATABASE_URL=${dbUrl}
@@ -192,6 +203,10 @@ IMAGE_PULL_POLICY=${process.env.IMAGE_PULL_POLICY || 'smart'}
 IMAGE_PULL_CACHE_TTL_SECS=${process.env.IMAGE_PULL_CACHE_TTL_SECS || '300'}
 PREWARM_IMAGES=${process.env.PREWARM_IMAGES || ''}
 PROXY_ENCRYPTION_KEY=${process.env.PROXY_ENCRYPTION_KEY || ''}
+REGISTRY_AUTH_PREFIXES=${envFileList(process.env.REGISTRY_AUTH_PREFIXES)}
+ALLOWED_IMAGE_PREFIXES=${envFileList(process.env.ALLOWED_IMAGE_PREFIXES)}
+IMAGE_OWNER_PREFIX=${(process.env.IMAGE_OWNER_PREFIX ?? '').trim()}
+WEBHOOK_ALLOW_PRIVATE_CIDRS=${envFileList(process.env.WEBHOOK_ALLOW_PRIVATE_CIDRS)}
 ${tlsEnvFileLine}
 ENVEOF
 

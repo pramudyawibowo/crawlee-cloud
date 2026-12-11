@@ -15,7 +15,7 @@ import {
   deleteKVStoreS3Prefix,
 } from '../storage/s3.js';
 import { authenticate } from '../auth/middleware.js';
-import { CreateKeyValueStoreSchema } from '../schemas/key-value-stores.js';
+import { CreateKeyValueStoreSchema } from '@crawlee-cloud/contract';
 import {
   getRequestWorkspace,
   requireWorkspaceRole,

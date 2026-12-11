@@ -195,7 +195,7 @@ services:
     dockerfile_path: docker/Dockerfile.api
     http_port: 3000
     instance_count: 1
-    instance_size_slug: basic-s
+    instance_size_slug: apps-s-1vcpu-2gb
     health_check:
       http_path: /health
     routes:
@@ -253,7 +253,7 @@ services:
     dockerfile_path: docker/Dockerfile.dashboard
     http_port: 3001
     instance_count: 1
-    instance_size_slug: basic-s
+    instance_size_slug: apps-s-1vcpu-2gb
     routes:
       - path: /dashboard
     envs:
@@ -326,6 +326,7 @@ apt-get install -y nodejs
 git clone https://github.com/crawlee-cloud/crawlee-cloud.git /opt/crawlee-cloud
 cd /opt/crawlee-cloud
 npm install
+npm run build --workspace=@crawlee-cloud/contract
 npm run build --workspace=@crawlee-cloud/api
 npm run build --workspace=@crawlee-cloud/runner
 cat > /etc/systemd/system/crawlee-runner.service << 'EOF'

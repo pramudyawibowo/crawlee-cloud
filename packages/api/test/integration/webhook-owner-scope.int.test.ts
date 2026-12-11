@@ -10,9 +10,17 @@
  * deliveries. The three WHERE clauses are also compared as source text by
  * packages/runner/test/webhook-retry.test.ts; this proves the SQL itself.
  */
+import { nanoid } from 'nanoid';
 import { describe, it, expect, beforeAll, afterEach, afterAll, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { createTestApp, runMigrations, createTestUser, cleanDatabase } from './setup.js';
+import type * as SafeHttp from '../../../runner/src/safe-http.js';
+
+// The runner's SSRF-safe dispatcher is mocked: no DNS or sockets in this test.
+vi.mock('../../../runner/src/safe-http.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof SafeHttp>();
+  return { ...actual, safeRequest: vi.fn() };
+});
 
 describe('Run-event webhooks are scoped to the run owner (integration)', () => {
   let app: FastifyInstance;
@@ -59,7 +67,27 @@ describe('Run-event webhooks are scoped to the run owner (integration)', () => {
     };
     const ownGlobal = await hook(a.token);
     await hook(b.token);
-    await hook(b.token, { actorId });
+    // B can no longer bind a webhook to A's actor through the API (the
+    // actor is resolved in B's scope)...
+    const crossTenant = await app.inject({
+      method: 'POST',
+      url: '/v2/webhooks',
+      headers: { authorization: `Bearer ${b.token}` },
+      payload: {
+        requestUrl: 'https://consumer.example.com/hook',
+        eventTypes: [eventType],
+        actorId,
+      },
+    });
+    expect(crossTenant.statusCode).toBe(404);
+    // ...so seed such a row directly: delivery must stay owner-scoped even if
+    // one exists (rows created before that check, or by a future bug).
+    const { query } = await import('../../src/db/index.js');
+    await query(
+      `INSERT INTO webhooks (id, user_id, event_types, request_url, actor_id)
+       VALUES ($1, $2, $3, 'https://consumer.example.com/hook', $4)`,
+      [nanoid(), b.userId, [eventType], actorId]
+    );
 
     const run = await app.inject({
       method: 'POST',
@@ -94,12 +122,16 @@ describe('Run-event webhooks are scoped to the run owner (integration)', () => {
     const { runId, ownGlobal } = await seed('ACTOR.RUN.SUCCEEDED');
     const { pool, query } = await import('../../src/db/index.js');
     await query(`UPDATE runs SET status = 'SUCCEEDED', finished_at = NOW() WHERE id = $1`, [runId]);
-    const fetchMock = vi.fn().mockResolvedValue({
+    const { safeRequest } = await import('../../../runner/src/safe-http.js');
+    const fetchMock = vi.mocked(safeRequest);
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue({
       ok: true,
       status: 200,
-      text: () => Promise.resolve(''),
+      body: '',
+      truncated: false,
+      url: 'https://consumer.example.com/hook',
     });
-    vi.stubGlobal('fetch', fetchMock);
 
     const { triggerWebhooks } = await import('../../../runner/src/queue.js');
     await triggerWebhooks(runId, 'SUCCEEDED', pool);

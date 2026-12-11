@@ -21,7 +21,7 @@ import { ZodError } from 'zod';
 import { pool } from '../db/index.js';
 import { optionalAuth, authenticate } from '../auth/middleware.js';
 import { decryptProxyPassword, encryptProxyPassword } from '../lib/proxy-crypto.js';
-import { UpdateUserSchema } from '../schemas/users.js';
+import { UpdateUserSchema } from '@crawlee-cloud/contract';
 
 export const usersRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('preHandler', async (request, reply) => {
@@ -70,7 +70,9 @@ export const usersRoutes: FastifyPluginAsync = async (fastify) => {
     const data: Record<string, unknown> = {
       id: request.user.id,
       username: u.username,
-      email: u.email,
+      // Run tokens (actor code, possibly third-party) don't get the owner's
+      // email; the SDK doesn't need it.
+      ...(request.user.runId ? {} : { email: u.email }),
       profile: {},
       isPaidUser: false,
       plan: 'FREE',

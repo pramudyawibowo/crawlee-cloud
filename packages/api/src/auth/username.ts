@@ -14,14 +14,19 @@
  * test/integration/username.int.test.ts).
  */
 
-export const USERNAME_MAX_LENGTH = 30;
+import { USERNAME_MAX_LENGTH } from '@crawlee-cloud/contract';
+
+export { USERNAME_MAX_LENGTH };
 
 /** Base length that leaves room for a `-NNN` suffix within the max. */
 const USERNAME_BASE_MAX_LENGTH = 26;
 
 /**
  * Names that are never handed out. `anonymous` is what `GET /v2/users/me`
- * reports for an unauthenticated caller. `admin` is deliberately not
+ * reports for an unauthenticated caller. `crawlee-cloud` and `library`
+ * would expand an IMAGE_OWNER_PREFIX such as `{username}` over the
+ * platform's local images and Docker Hub's official images
+ * (RESERVED_NAMESPACE_USERNAMES in src/lib/image-policy.ts). `admin` is deliberately not
  * reserved: the default ADMIN_EMAIL is admin@crawlee.cloud and the first
  * admin should get `admin`.
  */
@@ -31,6 +36,8 @@ export const RESERVED_USERNAMES: ReadonlySet<string> = new Set([
   'apify',
   'system',
   'anonymous',
+  'crawlee-cloud',
+  'library',
 ]);
 
 /**

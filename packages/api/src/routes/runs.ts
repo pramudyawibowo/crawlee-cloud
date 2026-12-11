@@ -16,7 +16,7 @@ import {
   AbortAllRunsBodySchema,
   RunsActorAnalyticsQuerySchema,
   type ListRunsQuery,
-} from '../schemas/runs.js';
+} from '@crawlee-cloud/contract';
 import { config } from '../config.js';
 import { computeYourCostUsd, hasRecordedPrice, type CostWindow } from '../lib/run-cost.js';
 import {
@@ -987,6 +987,19 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
     const { runId } = request.params;
     const { status, statusMessage } = UpdateRunSchema.parse(request.body);
 
+    // A run token may end its own run (Actor.fail()) but not move it back
+    // to READY/RUNNING: that would requeue the run for another container
+    // and a fresh timeout. The route scope already limits it to its own run.
+    if (request.user?.runId && status !== undefined && !TERMINAL_RUN_STATUSES.includes(status)) {
+      reply.status(403);
+      return {
+        error: {
+          type: 'insufficient-permissions',
+          message: 'A run token can only set a terminal status',
+        },
+      };
+    }
+
     const setClauses: string[] = ['modified_at = NOW()'];
     const values: unknown[] = [];
     let paramIndex = 1;
@@ -1010,6 +1023,11 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
     const isAdmin = request.user?.role === 'admin';
     const accessWhere = buildResourceAccessWhere(request.user!.id, isAdmin, values);
 
+    // A run token stays valid briefly after an abort (run-tokens.ts) so
+    // the actor can flush its writes; it must not turn ABORTED into its
+    // own exit status. Status-message updates still apply.
+    const onlyWhileRunning =
+      request.user?.runId && status !== undefined ? ` AND status = 'RUNNING'` : '';
     // CTE pattern: UPDATE returns the touched row, then we LEFT JOIN it
     // against datasets to populate default_dataset_item_count for the
     // formatRun output. Without this, the mutating endpoints would return
@@ -1020,7 +1038,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       `
       WITH updated AS (
         UPDATE runs SET ${setClauses.join(', ')}
-        WHERE id = ${runIdParam} AND ${accessWhere}
+        WHERE id = ${runIdParam} AND ${accessWhere}${onlyWhileRunning}
         RETURNING *
       )
       SELECT r.*, d.item_count AS default_dataset_item_count
@@ -1030,6 +1048,21 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       values
     );
 
+    if (!result.rows[0] && onlyWhileRunning) {
+      // Already finished (aborted): keep its status, still take the status
+      // message (Actor.fail('…') sends both), and report the run.
+      if (statusMessage !== undefined) {
+        await query(
+          'UPDATE runs SET status_message = $1, modified_at = NOW() WHERE id = $2 AND user_id = $3',
+          [statusMessage, runId, request.user!.id]
+        );
+      }
+      const current = await query<RunRow>(
+        `${RUN_SELECT_WITH_DATASET_COUNT} WHERE r.id = $1 AND r.user_id = $2`,
+        [runId, request.user!.id]
+      );
+      if (current.rows[0]) return { data: formatRun(current.rows[0]) };
+    }
     if (!result.rows[0]) {
       reply.status(404);
       return { error: { type: 'record-not-found', message: 'Run not found' } };
@@ -1166,6 +1199,11 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
             exit_code = NULL, status_message = NULL, modified_at = NOW()
         WHERE id = $1 AND status IN ('FAILED', 'ABORTED', 'TIMED-OUT') AND ${accessWhere}
         RETURNING *
+      ),
+      -- A previous attempt's token (left behind if its runner died before
+      -- revoking it) must not come back to life when this attempt runs.
+      revoked AS (
+        DELETE FROM run_tokens WHERE run_id IN (SELECT id FROM updated)
       )
       SELECT r.*, d.item_count AS default_dataset_item_count
       FROM updated r

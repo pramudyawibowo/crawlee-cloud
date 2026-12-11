@@ -18,6 +18,9 @@ This is a monorepo managed with npm workspaces and Turborepo:
 - `packages/runner` - Docker container orchestrator that polls and executes Actor runs
 - `packages/dashboard` - Next.js web UI for monitoring and management
 - `packages/cli` - Command-line tool for deploying and running Actors
+- `packages/contract` - `@crawlee-cloud/contract`: the Apify v2 request schemas (Zod) and pure helpers, shared with any other server that implements the same API. Runtime-neutral: no Node built-ins (its tsconfig has no Node types). Published to npm with each `v*` release by `publish-cli.yml` (zod is a peer dependency; the first version is published by hand, see its README)
+- `packages/runner-protocol` - `@crawlee-cloud/runner-protocol`: the runner protocol v2 server-side state machine (`step(state, message, now) → { state, effects }`: runs, leases with epochs, timers as effects, `LOST`, drain) plus pure runner-side guards. Pure and runtime-neutral (no Node types, no dependencies, no clock or I/O); hosts own persistence, sockets and timers. Not wired into the API or runner yet. Published to npm with each `v*` release by `publish-cli.yml`, like the contract (the first version is published by hand, see its README)
+- `packages/contract-suite` - private HTTP contract suite: scenarios run with the real `apify-client` against any Apify-compatible base URL (`CONTRACT_BASE_URL`), compared to golden answers recorded from real Apify (`npm run record`, needs `APIFY_TOKEN`; never in CI). `npm test` there runs only its unit tests; the suite runs via `npm run contract`, and in CI as the allowed-to-fail `contract-suite` job. See its README
 
 ## Commands
 
@@ -42,7 +45,7 @@ npm run dev --workspace=@crawlee-cloud/dashboard
 ### Testing & Quality
 
 ```bash
-# Run all tests (uses vitest workspace)
+# Run all tests (turbo runs each package's vitest config; root `npx vitest run` uses `test.projects`)
 npm test
 
 # Run tests for specific package
@@ -131,7 +134,7 @@ Built with Fastify, implements Apify v2 API endpoints:
   - `scaler.ts` - Autoscaler status (admin-only)
   - `system.ts` - System info and retention status (admin-only)
 
-- **Validation Schemas** (`src/schemas/`) - Zod schemas for request validation:
+- **Validation Schemas** (`packages/contract/src/schemas/`, imported from `@crawlee-cloud/contract`) - Zod schemas for request validation:
   - `actors.ts` - Actor create/update/run schemas
   - `datasets.ts` - Dataset create schema
   - `key-value-stores.ts` - KV store create schema
@@ -150,6 +153,7 @@ Built with Fastify, implements Apify v2 API endpoints:
   - `metrics.ts` - Prometheus metrics (`/metrics`, admin-only unless `METRICS_PUBLIC=true`)
   - `health.ts` - Liveness/readiness probes (`/health/live`, `/health/ready`)
   - `lib/run-cost.ts` - Compute-unit cost attribution for runs
+  - `lib/safe-http.ts` - SSRF-safe outbound HTTP for user-supplied URLs (webhook test dispatch); BYTE-IDENTICAL copy of the runner's `safe-http.ts`, enforced by a test in each package
   - `webhooks/apply-template.ts` - Apify-compatible webhook payload templating (kept in sync with the runner's copy)
 
 - **Storage Layer** (`src/storage/`):
@@ -179,12 +183,14 @@ Docker orchestration service:
   - Injects Apify SDK environment variables (`APIFY_TOKEN`, `APIFY_API_BASE_URL`, etc.)
   - Streams logs to Redis during execution
   - Enforces memory limits and timeouts
-  - Merges env vars: base env < actor env (from actor.json) < runtime env (from CLI `-e` flag)
+  - Merges env vars: base env < actor env (from actor.json) < runtime env (from CLI `-e` flag); reserved platform vars (`APIFY_*` except a small allowlist, some `CRAWLEE_*`) can't be overridden (`mergeActorEnv`)
+  - Gives each container a per-run token (`run-token.ts`, `run_tokens` table) instead of the runner's own key
 
 - **Supporting Modules** (`src/`):
   - `heartbeat.ts` - Publishes runner metrics to Redis every 30s (`runner:heartbeat:{runnerId}`, TTL 90s)
   - `proxy-resolver.ts` / `proxy-crypto.ts` - Three-tier proxy resolution (actor → user → platform) with AES-256-GCM credential decryption (`PROXY_ENCRYPTION_KEY`, required in production)
   - `webhook-template.ts` - Webhook payload templating + retry processor (KEEP-IN-SYNC copy of the API's `webhooks/apply-template.ts`)
+  - `safe-http.ts` - SSRF-safe outbound HTTP used for every webhook delivery (DNS resolved once, every address checked, connection pinned to the checked IP, manual redirects re-checked per hop, timeout + body cap). Byte-identical to the API's `lib/safe-http.ts`; the shared vectors live in `test/safe-http.suite.ts`
   - `wait.ts` - Readiness/wait helpers
 
 ### Database Schema
@@ -239,7 +245,7 @@ Environment variables are defined in `.env.example` (basic) and `.env.secure.exa
 
 ### Adding New API Endpoints
 
-1. Create Zod validation schema in `packages/api/src/schemas/`
+1. Create the Zod validation schema in `packages/contract/src/schemas/` and export it from `packages/contract/src/index.ts`
 2. Create route handler in `packages/api/src/routes/`, importing the schema
 3. Register the route plugin in `registerV2Routes()` (`packages/api/src/routes/index.ts`) with the `/v2` prefix — production and the integration test app both use it
 4. Follow Apify API response format for compatibility
@@ -270,7 +276,7 @@ Tests use Vitest with workspace configuration:
 Actors use standard Apify SDK with environment variable overrides:
 
 - `APIFY_API_BASE_URL` - Points to local API server
-- `APIFY_TOKEN` - User's API key
+- `APIFY_TOKEN` - Per-run token (`cpr_`): acts as the run's owner, limited to actor routes, valid only while the run is RUNNING (see `packages/api/src/auth/run-tokens.ts`)
 - `APIFY_ACTOR_RUN_ID` - Current run ID
 - `APIFY_DEFAULT_DATASET_ID` - Default dataset for `Actor.pushData()`
 - `APIFY_DEFAULT_KEY_VALUE_STORE_ID` - Default KV store
