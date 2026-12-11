@@ -1,5 +1,6 @@
 'use client';
 
+import { formatRelativeTime, formatTimeUntil } from '@/lib/server-clock';
 import { getDefaultScheduleTimeZone } from '@/lib/timezone';
 import { useEffect, useMemo, useState } from 'react';
 import { CalendarClock, Clock, Loader2, Plus, Save, Trash2 } from 'lucide-react';
@@ -188,11 +189,11 @@ export default function SchedulesPage() {
                   <div className="flex flex-wrap items-center gap-3 mt-2 font-mono text-[10px] text-muted-foreground tracking-wider">
                     <span className="flex items-center gap-1">
                       <Clock className="h-2.5 w-2.5" /> last ·{' '}
-                      {s.lastRunAt ? timeAgo(s.lastRunAt) : '—'}
+                      {s.lastRunAt ? formatRelativeTime(s.lastRunAt) : '—'}
                     </span>
                     <span className="flex items-center gap-1">
                       <Clock className="h-2.5 w-2.5" /> next ·{' '}
-                      {s.nextRunAt ? timeFromNow(s.nextRunAt) : '—'}
+                      {s.nextRunAt ? formatTimeUntil(s.nextRunAt) : '—'}
                     </span>
                   </div>
                 </div>
@@ -369,20 +370,3 @@ const INPUT =
   'w-full h-9 px-3 rounded-sm border border-border bg-input text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-signal/50';
 const SELECT =
   'w-full h-9 px-2 rounded-sm border border-border bg-input text-[13px] text-foreground focus:outline-none focus:border-signal/50';
-
-function timeAgo(iso: string): string {
-  const s = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
-  if (s < 60) return `${s}s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
-}
-
-function timeFromNow(iso: string): string {
-  const s = Math.floor((new Date(iso).getTime() - Date.now()) / 1000);
-  if (s < 0) return 'overdue';
-  if (s < 60) return `in ${s}s`;
-  if (s < 3600) return `in ${Math.floor(s / 60)}m`;
-  if (s < 86400) return `in ${Math.floor(s / 3600)}h`;
-  return `in ${Math.floor(s / 86400)}d`;
-}

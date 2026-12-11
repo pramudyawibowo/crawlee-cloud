@@ -45,7 +45,9 @@ import {
   resolveTimeBounds,
   type TimeRangePreset,
 } from '@/lib/run-time-filter';
+import { formatRelativeTime, formatRunDuration, getServerNowMs } from '@/lib/server-clock';
 import { formatDateTime, getTimeZoneLabel } from '@/lib/timezone';
+import { useDebouncedSearch } from '@/lib/use-debounced-search';
 import { cn, formatBytes } from '@/lib/utils';
 import { useConfirm } from '@/components/ui/confirm';
 import { useToast } from '@/components/ui/toast';
@@ -59,9 +61,8 @@ import { useToast } from '@/components/ui/toast';
 
     - status, actor & time filter → server-side (indexed, returns real total)
     - pagination (prev/next)      → server-side (offset + limit)
-    - search box                  → client-side, scoped to the current page
-                                    and labeled as such, to set the right
-                                    expectation
+    - search box                  → server-side (?q=, debounced, URL-synced)
+                                    across run ID, actor ID, actor name/title
     - status counts               → one COUNT query per group, in parallel
 
   The page header always surfaces "showing X–Y of Z" so a half-loaded view
@@ -163,6 +164,7 @@ function RunsPageContent() {
   // (e.g. `/runs?status=failed&actorId=abc123&range=24h`) and navigate back cleanly.
   const statusFilter = parseStatusGroup(searchParams.get('status'));
   const actorFilter = searchParams.get('actorId') ?? '';
+  const searchQuery = (searchParams.get('q') ?? '').trim();
   const rawSince = searchParams.get('since');
   const rawUntil = searchParams.get('until');
   const customSince = isValidIsoDatetime(rawSince) ? rawSince : '';
@@ -190,7 +192,6 @@ function RunsPageContent() {
   });
   const [actors, setActors] = useState<Record<string, Actor>>({});
   const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState('');
   const [costs, setCosts] = useState<Record<string, RunCostSummary | null>>({});
   // Rerun bookkeeping: in-flight ids (spinner + disabled) and ids already
   // rerun this session (the origin row STAYS terminal after a rerun —
@@ -204,26 +205,17 @@ function RunsPageContent() {
   const [abortMenuOpen, setAbortMenuOpen] = useState(false);
   const abortMenuRef = useRef<HTMLDivElement>(null);
   const [abortingIds, setAbortingIds] = useState<Set<string>>(new Set());
-  // Live 1s clock enabled only while at least one visible row is RUNNING
-  // so elapsed durations tick smoothly without unnecessary re-renders.
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  // Server-aligned clock: ticks every 1s while any visible run is RUNNING and
+  // every 15s when idle so relative timestamps never freeze or skew.
+  const [nowMs, setNowMs] = useState(() => getServerNowMs());
+  // Monotonic request counters discard stale responses from overlapping polls/filter edits.
+  const pageReqIdRef = useRef(0);
+  const countsReqIdRef = useRef(0);
   // Ids we've already asked the /costs endpoint about, so the 5s poll only
   // fetches newly-finished runs. A terminal run's cost is a one-shot fetch:
   // it can drift slightly while droplet siblings are still running, but the
   // table is triage — the detail page recomputes fresh on every view.
   const costAskedRef = useRef<Set<string>>(new Set());
-
-  const q = search.trim().toLowerCase();
-  const filtered = useMemo(() => {
-    if (!q) return items;
-    return items.filter((run) => {
-      const actor = actors[run.actId];
-      const haystack = [run.id, run.actId, actor?.name ?? '', actor?.title ?? '']
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(q);
-    });
-  }, [items, actors, q]);
 
   // Runs whose actor was deleted (actorId null) can only be reached via ALL.
   const abortableActors = useMemo(
@@ -248,48 +240,74 @@ function RunsPageContent() {
   const customFromInput = useMemo(() => isoToLocalInput(customSince), [customSince]);
   const customToInput = useMemo(() => isoToLocalInput(customUntil), [customUntil]);
 
-  function updateFilters(patch: {
-    status?: StatusGroup;
-    actorId?: string;
-    range?: TimeRangePreset;
-    since?: string;
-    until?: string;
-  }) {
-    const nextStatus = patch.status ?? statusFilter;
-    const nextActorId = patch.actorId ?? actorFilter;
-    const nextRange = patch.range ?? timeRange;
-    const nextSince =
-      nextRange === 'custom' ? (patch.since !== undefined ? patch.since : customSince) : '';
-    const nextUntil =
-      nextRange === 'custom' ? (patch.until !== undefined ? patch.until : customUntil) : '';
+  const updateFilters = useCallback(
+    (patch: {
+      status?: StatusGroup;
+      actorId?: string;
+      q?: string;
+      range?: TimeRangePreset;
+      since?: string;
+      until?: string;
+    }) => {
+      const nextStatus = patch.status ?? statusFilter;
+      const nextActorId = patch.actorId ?? actorFilter;
+      const nextQ = patch.q !== undefined ? patch.q.trim() : searchQuery;
+      const nextRange = patch.range ?? timeRange;
+      const nextSince =
+        nextRange === 'custom' ? (patch.since !== undefined ? patch.since : customSince) : '';
+      const nextUntil =
+        nextRange === 'custom' ? (patch.until !== undefined ? patch.until : customUntil) : '';
 
-    const params = new URLSearchParams(searchParams.toString());
-    if (nextStatus === 'all') params.delete('status');
-    else params.set('status', nextStatus);
+      const params = new URLSearchParams(searchParams.toString());
+      if (nextStatus === 'all') params.delete('status');
+      else params.set('status', nextStatus);
 
-    if (!nextActorId) params.delete('actorId');
-    else params.set('actorId', nextActorId);
+      if (!nextActorId) params.delete('actorId');
+      else params.set('actorId', nextActorId);
 
-    if (nextRange === 'all') {
-      params.delete('range');
-      params.delete('since');
-      params.delete('until');
-    } else {
-      params.set('range', nextRange);
-      if (nextRange === 'custom') {
-        if (nextSince) params.set('since', nextSince);
-        else params.delete('since');
-        if (nextUntil) params.set('until', nextUntil);
-        else params.delete('until');
-      } else {
+      if (!nextQ) params.delete('q');
+      else params.set('q', nextQ);
+
+      if (nextRange === 'all') {
+        params.delete('range');
         params.delete('since');
         params.delete('until');
+      } else {
+        params.set('range', nextRange);
+        if (nextRange === 'custom') {
+          if (nextSince) params.set('since', nextSince);
+          else params.delete('since');
+          if (nextUntil) params.set('until', nextUntil);
+          else params.delete('until');
+        } else {
+          params.delete('since');
+          params.delete('until');
+        }
       }
-    }
 
-    const qs = params.toString();
-    router.replace(qs ? `${pathname}?${qs}` : pathname);
-  }
+      const qs = params.toString();
+      router.replace(qs ? `${pathname}?${qs}` : pathname);
+    },
+    [
+      statusFilter,
+      actorFilter,
+      searchQuery,
+      timeRange,
+      customSince,
+      customUntil,
+      searchParams,
+      pathname,
+      router,
+    ]
+  );
+
+  const commitSearch = useCallback(
+    (next: string) => {
+      updateFilters({ q: next });
+    },
+    [updateFilters]
+  );
+  const [search, setSearch] = useDebouncedSearch(searchQuery, commitSearch);
 
   /**
    * Fetch the current page.
@@ -304,11 +322,13 @@ function RunsPageContent() {
       group: StatusGroup,
       off: number,
       actorId: string,
+      query: string,
       range: TimeRangePreset,
       sinceIso: string,
       untilIso: string,
       silent = false
     ) => {
+      const reqId = ++pageReqIdRef.current;
       if (range === 'custom' && sinceIso && untilIso && +new Date(sinceIso) > +new Date(untilIso)) {
         if (!silent) {
           setItems([]);
@@ -320,89 +340,85 @@ function RunsPageContent() {
       }
       if (!silent) setLoading(true);
       const actorParam = actorId || undefined;
+      const queryParam = query.trim() || undefined;
       const { since, until } = resolveTimeBounds(range, sinceIso, untilIso);
       try {
-        if (group === 'all') {
-          const page = await listRuns({
-            limit: PAGE_SIZE,
-            offset: off,
-            actorId: actorParam,
-            since,
-            until,
-          });
-          setItems(page.items);
-          setTotal(page.total);
-          setOffset(page.offset);
-        } else {
-          const statuses = STATUS_GROUPS[group];
-          const pages = await Promise.all(
-            statuses.map((s) =>
-              listRuns({
-                status: s,
-                limit: PAGE_SIZE,
-                offset: off,
-                actorId: actorParam,
-                since,
-                until,
-              })
-            )
-          );
-          // Merge multi-status pages by created_at desc, take first PAGE_SIZE.
-          const merged = pages
-            .flatMap((p) => p.items)
-            .sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt))
-            .slice(0, PAGE_SIZE);
-          setItems(merged);
-          setTotal(pages.reduce((acc, p) => acc + p.total, 0));
-          setOffset(off);
-        }
+        // Multi-status groups (failed, aborted) pass comma-joined statuses in a
+        // single request so SQL handles ordering and LIMIT/OFFSET accurately.
+        const page = await listRuns({
+          status: group === 'all' ? undefined : STATUS_GROUPS[group],
+          limit: PAGE_SIZE,
+          offset: off,
+          actorId: actorParam,
+          q: queryParam,
+          since,
+          until,
+        });
+        if (reqId !== pageReqIdRef.current) return;
+        setItems(page.items);
+        setTotal(page.total);
+        setOffset(page.offset);
+        setNowMs(getServerNowMs());
       } catch (err) {
+        if (reqId !== pageReqIdRef.current) return;
         if (!silent) {
           toast.error('Failed to load runs', {
             description: err instanceof Error ? err.message : 'Could not query run history',
           });
         }
       } finally {
-        if (!silent) setLoading(false);
+        if (reqId === pageReqIdRef.current && !silent) setLoading(false);
       }
     },
     [toast]
   );
 
   /** One lightweight COUNT request per chip — limit=1 keeps the page payload tiny. */
-  async function loadCounts(
-    actorId: string,
-    range: TimeRangePreset,
-    sinceIso: string,
-    untilIso: string
-  ) {
-    if (range === 'custom' && sinceIso && untilIso && +new Date(sinceIso) > +new Date(untilIso)) {
-      setCounts({ all: 0, queued: 0, running: 0, succeeded: 0, failed: 0, aborted: 0 });
-      return;
-    }
-    const actorParam = actorId || undefined;
-    const { since, until } = resolveTimeBounds(range, sinceIso, untilIso);
-    const allP = listRuns({ limit: 1, actorId: actorParam, since, until });
-    const groupPs: Array<Promise<{ key: StatusGroup; total: number }>> = (
-      Object.entries(STATUS_GROUPS) as Array<[Exclude<StatusGroup, 'all'>, Run['status'][]]>
-    ).map(async ([key, statuses]) => {
-      const subs = await Promise.all(
-        statuses.map((s) => listRuns({ status: s, limit: 1, actorId: actorParam, since, until }))
-      );
-      return { key, total: subs.reduce((acc, p) => acc + p.total, 0) };
-    });
-    const [all, ...groups] = await Promise.all([allP, ...groupPs]);
-    const next: Record<StatusGroup, number> = {
-      all: all.total,
-      queued: 0,
-      running: 0,
-      succeeded: 0,
-      failed: 0,
-      aborted: 0,
-    };
-    for (const g of groups) next[g.key] = g.total;
-    setCounts(next);
-  }
+  const loadCounts = useCallback(
+    async (
+      actorId: string,
+      query: string,
+      range: TimeRangePreset,
+      sinceIso: string,
+      untilIso: string
+    ) => {
+      const reqId = ++countsReqIdRef.current;
+      if (range === 'custom' && sinceIso && untilIso && +new Date(sinceIso) > +new Date(untilIso)) {
+        setCounts({ all: 0, queued: 0, running: 0, succeeded: 0, failed: 0, aborted: 0 });
+        return;
+      }
+      const actorParam = actorId || undefined;
+      const queryParam = query.trim() || undefined;
+      const { since, until } = resolveTimeBounds(range, sinceIso, untilIso);
+      const allP = listRuns({ limit: 1, actorId: actorParam, q: queryParam, since, until });
+      const groupPs: Array<Promise<{ key: StatusGroup; total: number }>> = (
+        Object.entries(STATUS_GROUPS) as Array<[Exclude<StatusGroup, 'all'>, Run['status'][]]>
+      ).map(async ([key, statuses]) => {
+        const res = await listRuns({
+          status: statuses,
+          limit: 1,
+          actorId: actorParam,
+          q: queryParam,
+          since,
+          until,
+        });
+        return { key, total: res.total };
+      });
+      const [all, ...groups] = await Promise.all([allP, ...groupPs]);
+      if (reqId !== countsReqIdRef.current) return;
+      const next: Record<StatusGroup, number> = {
+        all: all.total,
+        queued: 0,
+        running: 0,
+        succeeded: 0,
+        failed: 0,
+        aborted: 0,
+      };
+      for (const g of groups) next[g.key] = g.total;
+      setCounts(next);
+    },
+    []
+  );
 
   async function loadActiveByActor() {
     setActiveByActor(await getActiveRunsByActor());
@@ -421,8 +437,17 @@ function RunsPageContent() {
   async function refresh(silent = false) {
     try {
       await Promise.all([
-        loadPage(statusFilter, offset, actorFilter, timeRange, customSince, customUntil, silent),
-        loadCounts(actorFilter, timeRange, customSince, customUntil),
+        loadPage(
+          statusFilter,
+          offset,
+          actorFilter,
+          searchQuery,
+          timeRange,
+          customSince,
+          customUntil,
+          silent
+        ),
+        loadCounts(actorFilter, searchQuery, timeRange, customSince, customUntil),
         loadActors(),
         loadActiveByActor(),
       ]);
@@ -434,8 +459,8 @@ function RunsPageContent() {
   }
 
   /**
-   * Narrow tick used by the 5s auto-refresh interval. Re-fetches only
-   * what the operator is actively watching — the runs page.
+   * Live tick used by the 5s auto-refresh interval. Refreshes the visible page,
+   * status counts, and active-by-actor badge so transitions stay in sync.
    */
   async function pollTick() {
     await Promise.all([
@@ -443,11 +468,13 @@ function RunsPageContent() {
         statusFilter,
         offset,
         actorFilter,
+        searchQuery,
         timeRange,
         customSince,
         customUntil,
         /* silent */ true
       ),
+      loadCounts(actorFilter, searchQuery, timeRange, customSince, customUntil).catch(() => {}),
       loadActiveByActor().catch(() => {}),
     ]);
   }
@@ -475,8 +502,18 @@ function RunsPageContent() {
       markRerunDone(run);
       toast.success('Rerun started');
       await Promise.all([
-        loadPage(statusFilter, offset, actorFilter, timeRange, customSince, customUntil, true),
-        loadCounts(actorFilter, timeRange, customSince, customUntil),
+        loadPage(
+          statusFilter,
+          offset,
+          actorFilter,
+          searchQuery,
+          timeRange,
+          customSince,
+          customUntil,
+          true
+        ),
+        loadCounts(actorFilter, searchQuery, timeRange, customSince, customUntil),
+        loadActiveByActor().catch(() => {}),
       ]);
     } catch (err) {
       toast.error('Failed to rerun', { description: (err as Error).message });
@@ -491,7 +528,7 @@ function RunsPageContent() {
 
   async function handleRerunAllFailed() {
     if (bulkRerun !== null || rerunningIds.size > 0) return;
-    const targets = bulkRerunTargets(filtered, rerunDoneIds, rerunningIds);
+    const targets = bulkRerunTargets(items, rerunDoneIds, rerunningIds);
     if (targets.length === 0) return;
     const ok = await confirm({
       tone: 'warn',
@@ -524,8 +561,18 @@ function RunsPageContent() {
       });
     }
     await Promise.all([
-      loadPage(statusFilter, offset, actorFilter, timeRange, customSince, customUntil, true),
-      loadCounts(actorFilter, timeRange, customSince, customUntil),
+      loadPage(
+        statusFilter,
+        offset,
+        actorFilter,
+        searchQuery,
+        timeRange,
+        customSince,
+        customUntil,
+        true
+      ),
+      loadCounts(actorFilter, searchQuery, timeRange, customSince, customUntil),
+      loadActiveByActor().catch(() => {}),
     ]);
   }
 
@@ -547,8 +594,18 @@ function RunsPageContent() {
       await abortRun(id);
       toast.success('Run aborted');
       await Promise.all([
-        loadPage(statusFilter, offset, actorFilter, timeRange, customSince, customUntil, true),
-        loadCounts(actorFilter, timeRange, customSince, customUntil),
+        loadPage(
+          statusFilter,
+          offset,
+          actorFilter,
+          searchQuery,
+          timeRange,
+          customSince,
+          customUntil,
+          true
+        ),
+        loadCounts(actorFilter, searchQuery, timeRange, customSince, customUntil),
+        loadActiveByActor().catch(() => {}),
       ]);
     } catch (err) {
       toast.error('Failed to abort run', { description: (err as Error).message });
@@ -592,8 +649,17 @@ function RunsPageContent() {
         });
       }
       await Promise.all([
-        loadPage(statusFilter, offset, actorFilter, timeRange, customSince, customUntil, true),
-        loadCounts(actorFilter, timeRange, customSince, customUntil),
+        loadPage(
+          statusFilter,
+          offset,
+          actorFilter,
+          searchQuery,
+          timeRange,
+          customSince,
+          customUntil,
+          true
+        ),
+        loadCounts(actorFilter, searchQuery, timeRange, customSince, customUntil),
         loadActiveByActor(),
       ]);
     } catch (err) {
@@ -648,11 +714,11 @@ function RunsPageContent() {
     };
   }, [abortMenuOpen]);
 
-  // Reload status chip counts whenever the actor or time filter changes.
+  // Reload status chip counts whenever actor, search, or time filter changes.
   useEffect(() => {
     let alive = true;
     void Promise.resolve()
-      .then(() => loadCounts(actorFilter, timeRange, customSince, customUntil))
+      .then(() => loadCounts(actorFilter, searchQuery, timeRange, customSince, customUntil))
       .catch((err: unknown) => {
         if (!alive) return;
         toast.error('Failed to load run counts', {
@@ -662,20 +728,28 @@ function RunsPageContent() {
     return () => {
       alive = false;
     };
-  }, [actorFilter, timeRange, customSince, customUntil, toast]);
+  }, [actorFilter, searchQuery, timeRange, customSince, customUntil, loadCounts, toast]);
 
-  // Status, actor, or time filter changed (or initial mount): jump to page 0 and refetch.
+  // Status, actor, search, or time filter changed (or initial mount): jump to page 0 and refetch.
   useEffect(() => {
     let cancelled = false;
     void Promise.resolve().then(() => {
       if (!cancelled) {
-        return loadPage(statusFilter, 0, actorFilter, timeRange, customSince, customUntil);
+        return loadPage(
+          statusFilter,
+          0,
+          actorFilter,
+          searchQuery,
+          timeRange,
+          customSince,
+          customUntil
+        );
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [statusFilter, actorFilter, timeRange, customSince, customUntil, loadPage]);
+  }, [statusFilter, actorFilter, searchQuery, timeRange, customSince, customUntil, loadPage]);
 
   // Live updates: re-fetch the current page every POLL_RUNS_MS via pollTick.
   const pollTickRef = useRef(pollTick);
@@ -689,11 +763,12 @@ function RunsPageContent() {
     return () => clearInterval(id);
   }, []);
 
-  // Live 1s elapsed-duration ticker while any visible run is RUNNING.
+  // Server-aligned clock ticker: 1s while any visible run is RUNNING (smooth
+  // duration ticks), 15s when idle so "Started" relative ages stay fresh.
   const hasRunning = useMemo(() => items.some((r) => r.status === 'RUNNING'), [items]);
   useEffect(() => {
-    if (!hasRunning) return;
-    const id = setInterval(() => setNowMs(Date.now()), 1_000);
+    const intervalMs = hasRunning ? 1_000 : 15_000;
+    const id = setInterval(() => setNowMs(getServerNowMs()), intervalMs);
     return () => clearInterval(id);
   }, [hasRunning]);
 
@@ -724,14 +799,15 @@ function RunsPageContent() {
     [actors]
   );
 
-  const pageStart = total === 0 ? 0 : offset + 1;
-  const pageEnd = Math.min(offset + items.length, total);
+  const pageStart = total === 0 || items.length === 0 ? 0 : offset + 1;
+  const pageEnd = items.length === 0 ? 0 : Math.min(offset + items.length, total);
   const canPrev = offset > 0;
   const canNext = offset + PAGE_SIZE < total;
 
-  const rerunnableOnPage = bulkRerunTargets(filtered, rerunDoneIds, rerunningIds).length;
+  const rerunnableOnPage = bulkRerunTargets(items, rerunDoneIds, rerunningIds).length;
   const activeCount = activeTotals.running + activeTotals.queued;
-  const hasActiveFilters = statusFilter !== 'all' || Boolean(actorFilter) || timeRange !== 'all';
+  const hasActiveFilters =
+    statusFilter !== 'all' || Boolean(actorFilter) || Boolean(searchQuery) || timeRange !== 'all';
 
   return (
     <div className="space-y-6">
@@ -825,7 +901,7 @@ function RunsPageContent() {
         </div>
       </div>
 
-      {/* Filter bar — search is in-page only; actor, time & status chips drive the server query. */}
+      {/* Filter bar — search, actor, time & status chips all drive the server query. */}
       <div className="space-y-2.5">
         <div className="flex flex-col xl:flex-row xl:items-center gap-3">
           <div className="flex flex-col sm:flex-row sm:items-center gap-2 flex-1 min-w-0">
@@ -835,7 +911,7 @@ function RunsPageContent() {
                 type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="search the current page (id / actor)"
+                placeholder="search runs (id / actor)"
                 className="w-full h-9 pl-9 pr-3 rounded-sm border border-border bg-input text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-signal/50"
               />
             </div>
@@ -984,15 +1060,17 @@ function RunsPageContent() {
                   No runs match the active filters.{' '}
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      setSearch('');
                       updateFilters({
                         status: 'all',
                         actorId: '',
+                        q: '',
                         range: 'all',
                         since: '',
                         until: '',
-                      })
-                    }
+                      });
+                    }}
                     className="text-signal hover:underline font-mono text-[12px]"
                   >
                     clear filters
@@ -1002,44 +1080,6 @@ function RunsPageContent() {
                 <>
                   Start your first run from an actor page or via{' '}
                   <code className="font-mono text-foreground">crc run</code>.
-                </>
-              )}
-            </p>
-          </div>
-        ) : filtered.length === 0 ? (
-          <div className="grid-bg p-16 text-center">
-            <p className="font-mono text-[11px] tracking-widest text-muted-foreground">
-              [ NO MATCH ON THIS PAGE ]
-            </p>
-            <p className="text-[13px] text-muted-foreground mt-2">
-              Nothing on this page matches &ldquo;{search}&rdquo;
-              {' · '}
-              <button
-                type="button"
-                onClick={() => setSearch('')}
-                className="text-signal hover:underline font-mono text-[12px]"
-              >
-                clear search
-              </button>
-              {canNext && (
-                <>
-                  {' or '}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void loadPage(
-                        statusFilter,
-                        offset + PAGE_SIZE,
-                        actorFilter,
-                        timeRange,
-                        customSince,
-                        customUntil
-                      )
-                    }
-                    className="text-signal hover:underline font-mono text-[12px]"
-                  >
-                    next page
-                  </button>
                 </>
               )}
             </p>
@@ -1064,7 +1104,7 @@ function RunsPageContent() {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((run) => {
+                {items.map((run) => {
                   const actor = actors[run.actId];
                   const isRunning = run.status === 'RUNNING';
                   return (
@@ -1091,6 +1131,13 @@ function RunsPageContent() {
                           >
                             {actor.title || actor.name}
                           </AppLink>
+                        ) : run.actId ? (
+                          <AppLink
+                            href={`/actors/${run.actId}`}
+                            className="text-muted-foreground hover:text-foreground font-mono text-[12px]"
+                          >
+                            {run.actId.slice(0, 12)}
+                          </AppLink>
                         ) : (
                           <span className="text-muted-foreground/50 italic text-[12px]">
                             deleted
@@ -1106,7 +1153,7 @@ function RunsPageContent() {
                           isRunning ? 'text-info' : 'text-muted-foreground'
                         )}
                       >
-                        {fmtDuration(run.startedAt, run.finishedAt, nowMs)}
+                        {formatRunDuration(run.startedAt, run.finishedAt, { isRunning, nowMs })}
                       </td>
                       <td className="px-5 py-3 font-mono text-[11px] tnum text-right whitespace-nowrap">
                         {run.peakMemoryMb ? (
@@ -1163,13 +1210,17 @@ function RunsPageContent() {
                         title={
                           run.startedAt && run.status !== 'READY'
                             ? formatDateTime(run.startedAt)
-                            : `created ${formatDateTime(run.createdAt)}`
+                            : run.status === 'READY'
+                              ? `queued · created ${formatDateTime(run.createdAt)}`
+                              : `never started · created ${formatDateTime(run.createdAt)}`
                         }
                       >
                         {run.startedAt && run.status !== 'READY' ? (
-                          timeAgo(run.startedAt, nowMs)
-                        ) : (
+                          formatRelativeTime(run.startedAt, nowMs)
+                        ) : run.status === 'READY' ? (
                           <span>queued</span>
+                        ) : (
+                          <span className="text-muted-foreground/40">—</span>
                         )}
                       </td>
                       <td className="px-2 py-3 text-center whitespace-nowrap">
@@ -1235,6 +1286,7 @@ function RunsPageContent() {
                     statusFilter,
                     Math.max(0, offset - PAGE_SIZE),
                     actorFilter,
+                    searchQuery,
                     timeRange,
                     customSince,
                     customUntil
@@ -1252,6 +1304,7 @@ function RunsPageContent() {
                     statusFilter,
                     offset + PAGE_SIZE,
                     actorFilter,
+                    searchQuery,
                     timeRange,
                     customSince,
                     customUntil
@@ -1282,22 +1335,4 @@ export default function RunsPage() {
       <RunsPageContent />
     </Suspense>
   );
-}
-
-function fmtDuration(startedAt?: string, finishedAt?: string, nowMs = Date.now()): string {
-  if (!startedAt) return '—';
-  const start = new Date(startedAt).getTime();
-  const end = finishedAt ? new Date(finishedAt).getTime() : nowMs;
-  const s = Math.max(0, Math.floor((end - start) / 1000));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
-  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-}
-
-function timeAgo(iso: string, nowMs = Date.now()): string {
-  const s = Math.max(0, Math.floor((nowMs - new Date(iso).getTime()) / 1000));
-  if (s < 60) return `${s}s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
 }

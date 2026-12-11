@@ -1,5 +1,6 @@
 'use client';
 
+import { formatRelativeTime as timeAgo } from '@/lib/server-clock';
 import { Suspense, useEffect, useState } from 'react';
 import { Database, Download, Eye, Search, Trash2 } from 'lucide-react';
 import { AppLink } from '@/components/app-link';
@@ -189,14 +190,6 @@ function DatasetsContent() {
       <Pagination total={total} offset={offset} limit={PAGE_SIZE} onChange={setOffset} />
     </div>
   );
-}
-
-function timeAgo(iso: string): string {
-  const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
-  if (s < 60) return `${s}s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
 }
 
 export default function DatasetsPage() {

@@ -242,6 +242,47 @@ describe('Actor Runs Routes', () => {
         '2026-02-01T00:00:00.000Z',
       ]);
     });
+
+    it('searches across run ID, actor ID, actor name, and actor title via ?q=', async () => {
+      mockEmptyPage();
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v2/actor-runs?q=100%25_old-run&status=FAILED,TIMED-OUT&offset=50&limit=50',
+      });
+
+      expect(response.statusCode).toBe(200);
+      const [countSql, countParams] = mockQuery.mock.calls[0] as [string, unknown[]];
+      const [selectSql, selectParams] = mockQuery.mock.calls[1] as [string, unknown[]];
+
+      expect(countSql).toContain('LEFT JOIN actors a ON a.id = r.actor_id');
+      expect(selectSql).toContain('LEFT JOIN actors a ON a.id = r.actor_id');
+      expect(countSql).toContain(
+        'r.id ILIKE $3 OR r.actor_id ILIKE $3 OR a.name ILIKE $3 OR a.title ILIKE $3'
+      );
+      expect(countParams).toEqual(['test-user-id', ['FAILED', 'TIMED-OUT'], '%100\\%\\_old-run%']);
+      expect(selectSql).toContain('LIMIT $4 OFFSET $5');
+      expect(selectParams).toEqual([
+        'test-user-id',
+        ['FAILED', 'TIMED-OUT'],
+        '%100\\%\\_old-run%',
+        50,
+        50,
+      ]);
+    });
+
+    it('skips actors join and ILIKE when ?q= is blank', async () => {
+      mockEmptyPage();
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v2/actor-runs?q=%20%20',
+      });
+
+      expect(response.statusCode).toBe(200);
+      const [countSql, countParams] = mockQuery.mock.calls[0] as [string, unknown[]];
+      expect(countSql).not.toContain('LEFT JOIN actors');
+      expect(countSql).not.toContain('ILIKE');
+      expect(countParams).toEqual(['test-user-id']);
+    });
   });
 
   describe('GET /v2/actor-runs/stats', () => {
@@ -404,6 +445,22 @@ describe('Actor Runs Routes', () => {
       expect(response.statusCode).toBe(200);
       const body = JSON.parse(response.body);
       expect(body.data.status).toBe('SUCCEEDED');
+    });
+
+    it('stamps started_at with COALESCE(started_at, NOW()) when transitioning to RUNNING', async () => {
+      mockQuery.mockResolvedValueOnce({
+        rows: [createRunRow({ status: 'RUNNING', started_at: new Date() })],
+      });
+
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/v2/actor-runs/run-1',
+        payload: { status: 'RUNNING' },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const [sql] = mockQuery.mock.calls[0] as [string];
+      expect(sql).toContain('started_at = COALESCE(started_at, NOW())');
     });
 
     it('should update status message', async () => {

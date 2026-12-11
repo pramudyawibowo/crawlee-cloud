@@ -37,6 +37,17 @@ export async function configureHttp(app: FastifyInstance): Promise<void> {
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'],
     allowedHeaders: ['Content-Type', 'Authorization', 'x-org-id'],
+    exposedHeaders: ['Date', 'X-Server-Time'],
+  });
+
+  // Expose the API server's UTC clock so browser clients can compensate for
+  // client-vs-server clock skew when computing relative times ("2m ago") and
+  // live durations (unlike `Date`, reverse proxies do not overwrite custom headers).
+  app.addHook('onSend', async (_request, reply, payload) => {
+    if (!reply.hasHeader('x-server-time')) {
+      reply.header('x-server-time', new Date().toISOString());
+    }
+    return payload;
   });
 
   // Enable compression/decompression (handles gzip request bodies from SDK)

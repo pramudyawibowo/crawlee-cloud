@@ -6,6 +6,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type pg from 'pg';
 import { nanoid } from 'nanoid';
 import { query, getClient } from '../db/index.js';
+import { appendSearchCondition } from '../db/search.js';
 import { redis } from '../storage/redis.js';
 import { authenticate } from '../auth/middleware.js';
 import {
@@ -121,6 +122,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
    *   status   = READY|RUNNING|SUCCEEDED|FAILED|TIMING-OUT|TIMED-OUT|ABORTING|ABORTED,
    *              or a comma-separated list of them (any-of)
    *   actorId  = filter to one actor
+   *   q        = case-insensitive substring search (run id, actor id, actor name/title)
    *   since    = ISO datetime, runs created at >= this (extension)
    *   until    = ISO datetime, runs created at <  this (extension)
    *   startedAfter / startedBefore = ISO datetime, run start time (created
@@ -1008,6 +1010,10 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       setClauses.push(`status = $${paramIndex++}`);
       values.push(status);
 
+      if (status === 'RUNNING') {
+        setClauses.push('started_at = COALESCE(started_at, NOW())');
+      }
+
       // Set finished_at if terminal status
       if (TERMINAL_RUN_STATUSES.includes(status)) {
         setClauses.push('finished_at = NOW()');
@@ -1723,15 +1729,26 @@ export async function listRuns(userId: string, q: ListRunsQuery, ws?: WorkspaceS
     where.push(`COALESCE(r.started_at, r.created_at) <= $${p++}`);
     params.push(q.startedBefore);
   }
-  const whereSql = where.join(' AND ');
+  const hasSearch = Boolean(q.q && q.q.trim());
+  const actorJoin = hasSearch ? ' LEFT JOIN actors a ON a.id = r.actor_id' : '';
+  let whereSql = where.join(' AND ');
+  if (hasSearch) {
+    whereSql = appendSearchCondition(whereSql, params, q.q!, [
+      'r.id',
+      'r.actor_id',
+      'a.name',
+      'a.title',
+    ]);
+    p = params.length + 1;
+  }
 
   const [countResult, pageResult] = await Promise.all([
     query<{ total: string }>(
-      `SELECT COUNT(*)::text AS total FROM runs r WHERE ${whereSql}`,
+      `SELECT COUNT(*)::text AS total FROM runs r${actorJoin} WHERE ${whereSql}`,
       params
     ),
     query<RunRow>(
-      `${RUN_SELECT_WITH_DATASET_COUNT}
+      `${RUN_SELECT_WITH_DATASET_COUNT}${actorJoin ? `\n      ${actorJoin.trim()}` : ''}
        WHERE ${whereSql}
        ORDER BY r.created_at ${desc ? 'DESC' : 'ASC'}, r.id ${desc ? 'DESC' : 'ASC'}
        LIMIT $${p++} OFFSET $${p++}`,

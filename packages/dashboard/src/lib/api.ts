@@ -4,6 +4,8 @@
  * Handles authenticated requests to the backend API.
  */
 
+import { syncServerClockFromHeaders } from '@/lib/server-clock';
+
 export function getApiUrl(): string {
   if (typeof window !== 'undefined') {
     const runtimeUrl = (window as any).__ENV__?.NEXT_PUBLIC_API_URL;
@@ -525,6 +527,8 @@ async function fetchApi<T>(endpoint: string, options: RequestInit = {}): Promise
     headers,
   });
 
+  syncServerClockFromHeaders(res.headers);
+
   if (!res.ok) {
     const error = await res.json().catch(() => ({ error: { message: 'Request failed' } }));
     throw new Error(error.error?.message || 'Request failed');
@@ -640,8 +644,11 @@ export async function getSystemResources(): Promise<SystemResources> {
 
 // Runs
 export interface ListRunsParams {
-  status?: Run['status'];
+  /** Single status or list of statuses (comma-joined for the API) */
+  status?: Run['status'] | ReadonlyArray<Run['status']>;
   actorId?: string;
+  /** Case-insensitive substring search across run ID, actor ID, actor name/title */
+  q?: string;
   /** ISO datetime — runs with created_at >= since */
   since?: string;
   /** ISO datetime — runs with created_at < until */
@@ -670,8 +677,13 @@ export interface RunsListPage {
  */
 export async function listRuns(params: ListRunsParams = {}): Promise<RunsListPage> {
   const qs = new URLSearchParams();
-  if (params.status) qs.set('status', params.status);
+  if (params.status) {
+    const statusValue = typeof params.status === 'string' ? params.status : params.status.join(',');
+    if (statusValue) qs.set('status', statusValue);
+  }
   if (params.actorId) qs.set('actorId', params.actorId);
+  const trimmedQ = params.q?.trim();
+  if (trimmedQ) qs.set('q', trimmedQ);
   if (params.since) qs.set('since', params.since);
   if (params.until) qs.set('until', params.until);
   if (params.limit !== undefined) qs.set('limit', String(params.limit));

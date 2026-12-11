@@ -1,3 +1,4 @@
+import { getServerNowMs } from '@/lib/server-clock';
 import { getConfiguredTimeZone } from '@/lib/timezone';
 
 export type TimeRangePreset = 'all' | '1h' | '6h' | '24h' | 'today' | '7d' | '30d' | 'custom';
@@ -147,7 +148,7 @@ export function resolveTimeBounds(
   customUntil?: string | null,
   options?: { nowMs?: number; timeZone?: string }
 ): ResolvedTimeBounds {
-  const nowMs = options?.nowMs ?? Date.now();
+  const nowMs = options?.nowMs ?? getServerNowMs();
   const tz = options?.timeZone !== undefined ? options.timeZone : getConfiguredTimeZone();
 
   switch (preset) {

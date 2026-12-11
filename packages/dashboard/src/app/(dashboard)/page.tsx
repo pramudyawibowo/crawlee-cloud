@@ -1,6 +1,7 @@
 'use client';
 
-import { formatHourWindow } from '@/lib/timezone';
+import { formatRelativeTime, getServerNowMs } from '@/lib/server-clock';
+import { formatDateTime, formatHourWindow } from '@/lib/timezone';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ArrowUpRight, BarChart3, Hammer, ListChecks, Plus, Webhook, Zap } from 'lucide-react';
@@ -597,6 +598,13 @@ export default function ConsolePage() {
                           >
                             {actor.title || actor.name}
                           </AppLink>
+                        ) : run.actId ? (
+                          <AppLink
+                            href={`/actors/${run.actId}`}
+                            className="text-muted-foreground hover:text-foreground font-mono text-[12px]"
+                          >
+                            {run.actId.slice(0, 12)}
+                          </AppLink>
                         ) : (
                           <span className="text-muted-foreground/50 italic text-[12px]">
                             deleted actor
@@ -607,8 +615,23 @@ export default function ConsolePage() {
                     <td className="px-5 py-3 whitespace-nowrap">
                       <StatusChip status={run.status} />
                     </td>
-                    <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right whitespace-nowrap">
-                      {timeAgo(run.createdAt)}
+                    <td
+                      className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right whitespace-nowrap"
+                      title={
+                        run.startedAt && run.status !== 'READY'
+                          ? formatDateTime(run.startedAt)
+                          : run.status === 'READY'
+                            ? `queued · created ${formatDateTime(run.createdAt)}`
+                            : `never started · created ${formatDateTime(run.createdAt)}`
+                      }
+                    >
+                      {run.startedAt && run.status !== 'READY' ? (
+                        formatRelativeTime(run.startedAt)
+                      ) : run.status === 'READY' ? (
+                        <span>queued</span>
+                      ) : (
+                        <span className="text-muted-foreground/40">—</span>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -698,7 +721,7 @@ function formatBucketHour(iso: string): string {
   const d = new Date(iso);
   // Floor (not round) — buckets are hour-aligned, so a label flip should
   // happen at the next hour boundary, not at the 30-min mark.
-  const hours = Math.floor((Date.now() - d.getTime()) / 3600_000);
+  const hours = Math.floor((getServerNowMs() - d.getTime()) / 3600_000);
   if (hours <= 0) return 'this hour';
   if (hours === 1) return '1h ago';
   return `${hours}h ago`;
@@ -706,14 +729,6 @@ function formatBucketHour(iso: string): string {
 
 function formatBucketWindow(iso: string): string {
   return formatHourWindow(iso);
-}
-
-function timeAgo(iso: string): string {
-  const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
-  if (s < 60) return `${s}s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
 }
 
 function formatDurationSecs(secs: number | null): string {

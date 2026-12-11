@@ -28,6 +28,7 @@ import {
   utf8ToBase64,
   wouldReadAsLegacy,
 } from '@/lib/api';
+import { getServerClockOffsetMs, resetServerClock } from '@/lib/server-clock';
 // The API's own parser: what the server makes of the request the dashboard sends.
 import { parseRunStartRequest } from '../../api/src/lib/run-body';
 
@@ -379,5 +380,47 @@ describe('list querystring construction', () => {
 
     const [url] = fetchMock.mock.calls[0] as [string];
     expect(url).toBe('http://localhost:3000/v2/actor-runs');
+  });
+
+  it('serializes multi-status arrays and trimmed q search param', async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse({ data: { items: [], total: 0, count: 0, offset: 50, limit: 50, desc: true } })
+    );
+
+    await listRuns({ status: ['FAILED', 'TIMED-OUT'], q: '  old-run-123  ', offset: 50 });
+
+    const [url] = fetchMock.mock.calls[0] as [string];
+    const parsed = new URL(url);
+    expect(parsed.pathname).toBe('/v2/actor-runs');
+    expect(parsed.searchParams.get('status')).toBe('FAILED,TIMED-OUT');
+    expect(parsed.searchParams.get('q')).toBe('old-run-123');
+    expect(parsed.searchParams.get('offset')).toBe('50');
+  });
+
+  it('omits whitespace-only q search param', async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse({ data: { items: [], total: 0, count: 0, offset: 0, limit: 50, desc: true } })
+    );
+
+    await listRuns({ q: '   ' });
+
+    const [url] = fetchMock.mock.calls[0] as [string];
+    expect(url).toBe('http://localhost:3000/v2/actor-runs');
+  });
+
+  it('syncs server clock offset from X-Server-Time response header', async () => {
+    resetServerClock();
+    const oneHourBehind = new Date(Date.now() - 3_600_000).toISOString();
+    fetchMock.mockResolvedValue({
+      ...jsonResponse({
+        data: { items: [], total: 0, count: 0, offset: 0, limit: 50, desc: true },
+      }),
+      headers: new Headers({ 'X-Server-Time': oneHourBehind }),
+    });
+
+    await listRuns();
+
+    expect(getServerClockOffsetMs()).toBeLessThan(-3_500_000);
+    resetServerClock();
   });
 });

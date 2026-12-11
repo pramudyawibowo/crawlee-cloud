@@ -59,6 +59,13 @@ export const ListRunsQuerySchema = z.object({
     .pipe(z.array(z.enum(RUN_STATUSES)).min(1))
     .optional(),
   actorId: z.string().min(1).max(21).optional(),
+  // Crawlee Cloud extension (dashboard): case-insensitive substring search
+  // across run ID, actor ID, actor name, and actor title.
+  q: z
+    .string()
+    .max(200)
+    .transform((s) => s.trim() || undefined)
+    .optional(),
   // Crawlee Cloud extension (dashboard): creation time, since inclusive,
   // until exclusive.
   since: z.string().datetime().optional(),
@@ -93,7 +100,11 @@ export type RunsHistogramQuery = z.infer<typeof RunsHistogramQuerySchema>;
  */
 export const AbortAllRunsBodySchema = z.object({
   actorId: z.string().min(1).max(64).optional(),
-  statuses: z.array(z.enum(['READY', 'RUNNING'])).min(1).max(2).optional(),
+  statuses: z
+    .array(z.enum(['READY', 'RUNNING']))
+    .min(1)
+    .max(2)
+    .optional(),
 });
 
 export type AbortAllRunsBody = z.infer<typeof AbortAllRunsBodySchema>;

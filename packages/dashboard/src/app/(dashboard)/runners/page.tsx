@@ -1,5 +1,6 @@
 'use client';
 
+import { formatRelativeTime as timeAgo } from '@/lib/server-clock';
 import { useEffect, useState } from 'react';
 import { Cpu, RotateCw, ShieldAlert } from 'lucide-react';
 import { getScalerStatus, type RunnerInfo, type ScalerStatus } from '@/lib/api';
@@ -259,12 +260,4 @@ function Tile({
       </div>
     </div>
   );
-}
-
-function timeAgo(iso: string): string {
-  const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
-  if (s < 60) return `${s}s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
 }

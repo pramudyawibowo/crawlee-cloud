@@ -1,5 +1,6 @@
 'use client';
 
+import { formatRelativeTime, formatRunDuration } from '@/lib/server-clock';
 import { formatDateTime, formatTime } from '@/lib/timezone';
 import { use, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
@@ -1073,7 +1074,7 @@ function BuildsPanel({
                     )}
                   </td>
                   <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right">
-                    {timeAgo(b.createdAt)}
+                    {formatRelativeTime(b.createdAt)}
                   </td>
                   <td className="px-5 py-3 text-right">
                     {(b.status === 'BUILDING' || b.status === 'PENDING') && (
@@ -1529,7 +1530,9 @@ function RunsPanel({
                   <StatusChip status={r.status} />
                 </td>
                 <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum whitespace-nowrap">
-                  {fmtRunDuration(r.startedAt, r.finishedAt)}
+                  {formatRunDuration(r.startedAt, r.finishedAt, {
+                    isRunning: r.status === 'RUNNING',
+                  })}
                 </td>
                 <td
                   className="px-5 py-3 font-mono text-[11px] tnum text-right whitespace-nowrap"
@@ -1563,8 +1566,23 @@ function RunsPanel({
                     <span className="text-muted-foreground/40">—</span>
                   )}
                 </td>
-                <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right">
-                  {timeAgo(r.createdAt)}
+                <td
+                  className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right whitespace-nowrap"
+                  title={
+                    r.startedAt && r.status !== 'READY'
+                      ? formatDateTime(r.startedAt)
+                      : r.status === 'READY'
+                        ? `queued · created ${formatDateTime(r.createdAt)}`
+                        : `never started · created ${formatDateTime(r.createdAt)}`
+                  }
+                >
+                  {r.startedAt && r.status !== 'READY' ? (
+                    formatRelativeTime(r.startedAt)
+                  ) : r.status === 'READY' ? (
+                    <span>queued</span>
+                  ) : (
+                    <span className="text-muted-foreground/40">—</span>
+                  )}
                 </td>
                 <td className="px-2 py-3 text-center">
                   {(r.status === 'READY' || r.status === 'RUNNING') && (
@@ -1643,17 +1661,11 @@ function DefRow({
 // FORMATTERS
 // ===========================================================================
 
-function fmtRunDuration(startedAt?: string, finishedAt?: string): string {
-  if (!startedAt) return '—';
-  const start = new Date(startedAt).getTime();
-  const end = finishedAt ? new Date(finishedAt).getTime() : Date.now();
-  return fmtDuration(Math.floor((end - start) / 1000));
-}
-
 function fmtDuration(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+  const s = Math.max(0, seconds);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 }
 
 function fmtBytes(b: number): string {
@@ -1661,12 +1673,4 @@ function fmtBytes(b: number): string {
   if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
   if (b < 1024 * 1024 * 1024) return `${(b / 1024 / 1024).toFixed(1)} MB`;
   return `${(b / 1024 / 1024 / 1024).toFixed(2)} GB`;
-}
-
-function timeAgo(iso: string): string {
-  const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
-  if (s < 60) return `${s}s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
 }
