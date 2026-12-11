@@ -4,6 +4,9 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Ban,
   Calendar,
   Check,
@@ -22,7 +25,7 @@ import { AppLink } from '@/components/app-link';
 import { StatusChip } from '@/components/ui/badge';
 import { CopyButton } from '@/components/ui/copy-button';
 import { TableSkeleton } from '@/components/ui/skeleton';
-import type { ActiveRunsByActor, Actor, Run } from '@/lib/api';
+import type { ActiveRunsByActor, Actor, Run, RunSortBy } from '@/lib/api';
 import {
   abortAllRuns,
   abortRun,
@@ -95,6 +98,37 @@ const STATUS_GROUPS: Record<Exclude<StatusGroup, 'all'>, Run['status'][]> = {
   aborted: ['ABORTING', 'ABORTED'],
 };
 
+type SortDirection = 'asc' | 'desc';
+
+const DEFAULT_SORT_BY: RunSortBy = 'createdAt';
+const DEFAULT_SORT_DIR: SortDirection = 'desc';
+
+const VALID_SORT_FIELDS = new Set<RunSortBy>([
+  'createdAt',
+  'startedAt',
+  'id',
+  'actor',
+  'status',
+  'duration',
+  'ram',
+  'bandwidth',
+  'items',
+]);
+
+/** Text columns default to ascending (A→Z); numeric/time columns default to descending (newest/largest first). */
+const TEXT_SORT_FIELDS = new Set<RunSortBy>(['id', 'actor', 'status']);
+
+function parseSortBy(raw: string | null): RunSortBy {
+  if (raw && VALID_SORT_FIELDS.has(raw as RunSortBy)) {
+    return raw as RunSortBy;
+  }
+  return DEFAULT_SORT_BY;
+}
+
+function parseSortDir(raw: string | null): SortDirection {
+  return raw === 'asc' ? 'asc' : DEFAULT_SORT_DIR;
+}
+
 /**
  * Auto-refresh cadence for the runs grid. 5s is the operator-feel sweet
  * spot — fast enough that READY→RUNNING→SUCCEEDED transitions show up
@@ -153,6 +187,52 @@ function AbortMenuItem({
   );
 }
 
+function SortableHeader({
+  label,
+  column,
+  activeColumn,
+  direction,
+  align = 'left',
+  onSort,
+}: {
+  label: string;
+  column: RunSortBy;
+  activeColumn: RunSortBy;
+  direction: SortDirection;
+  align?: 'left' | 'right';
+  onSort: (column: RunSortBy) => void;
+}) {
+  const isActive =
+    column === 'createdAt'
+      ? activeColumn === 'createdAt' || activeColumn === 'startedAt'
+      : activeColumn === column;
+  const Icon = isActive ? (direction === 'asc' ? ArrowUp : ArrowDown) : ArrowUpDown;
+  return (
+    <th
+      aria-sort={isActive ? (direction === 'asc' ? 'ascending' : 'descending') : 'none'}
+      className={cn('px-5 py-2 font-normal whitespace-nowrap', align === 'right' && 'text-right')}
+    >
+      <button
+        type="button"
+        onClick={() => onSort(column)}
+        className={cn(
+          'group inline-flex items-center gap-1 uppercase tracking-widest transition-colors hover:text-foreground',
+          align === 'right' && 'justify-end',
+          isActive && 'text-foreground'
+        )}
+      >
+        <span>{label}</span>
+        <Icon
+          className={cn(
+            'h-3 w-3 shrink-0 transition-opacity',
+            isActive ? 'text-signal opacity-100' : 'opacity-35 group-hover:opacity-80'
+          )}
+        />
+      </button>
+    </th>
+  );
+}
+
 function RunsPageContent() {
   const toast = useToast();
   const confirm = useConfirm();
@@ -165,6 +245,8 @@ function RunsPageContent() {
   const statusFilter = parseStatusGroup(searchParams.get('status'));
   const actorFilter = searchParams.get('actorId') ?? '';
   const searchQuery = (searchParams.get('q') ?? '').trim();
+  const sortBy = parseSortBy(searchParams.get('sortBy'));
+  const sortDir = parseSortDir(searchParams.get('sortDir'));
   const rawSince = searchParams.get('since');
   const rawUntil = searchParams.get('until');
   const customSince = isValidIsoDatetime(rawSince) ? rawSince : '';
@@ -248,6 +330,8 @@ function RunsPageContent() {
       range?: TimeRangePreset;
       since?: string;
       until?: string;
+      sortBy?: RunSortBy;
+      sortDir?: SortDirection;
     }) => {
       const nextStatus = patch.status ?? statusFilter;
       const nextActorId = patch.actorId ?? actorFilter;
@@ -257,6 +341,8 @@ function RunsPageContent() {
         nextRange === 'custom' ? (patch.since !== undefined ? patch.since : customSince) : '';
       const nextUntil =
         nextRange === 'custom' ? (patch.until !== undefined ? patch.until : customUntil) : '';
+      const nextSortBy = patch.sortBy ?? sortBy;
+      const nextSortDir = patch.sortDir ?? sortDir;
 
       const params = new URLSearchParams(searchParams.toString());
       if (nextStatus === 'all') params.delete('status');
@@ -285,6 +371,15 @@ function RunsPageContent() {
         }
       }
 
+      if (nextSortBy === DEFAULT_SORT_BY && nextSortDir === DEFAULT_SORT_DIR) {
+        params.delete('sortBy');
+        params.delete('sortDir');
+      } else {
+        if (nextSortBy === DEFAULT_SORT_BY) params.delete('sortBy');
+        else params.set('sortBy', nextSortBy);
+        params.set('sortDir', nextSortDir);
+      }
+
       const qs = params.toString();
       router.replace(qs ? `${pathname}?${qs}` : pathname);
     },
@@ -295,10 +390,33 @@ function RunsPageContent() {
       timeRange,
       customSince,
       customUntil,
+      sortBy,
+      sortDir,
       searchParams,
       pathname,
       router,
     ]
+  );
+
+  const handleSort = useCallback(
+    (column: RunSortBy) => {
+      const isActive =
+        column === 'createdAt'
+          ? sortBy === 'createdAt' || sortBy === 'startedAt'
+          : sortBy === column;
+      if (isActive) {
+        updateFilters({
+          sortBy: column,
+          sortDir: sortDir === 'desc' ? 'asc' : 'desc',
+        });
+      } else {
+        updateFilters({
+          sortBy: column,
+          sortDir: TEXT_SORT_FIELDS.has(column) ? 'asc' : 'desc',
+        });
+      }
+    },
+    [sortBy, sortDir, updateFilters]
   );
 
   const commitSearch = useCallback(
@@ -326,6 +444,8 @@ function RunsPageContent() {
       range: TimeRangePreset,
       sinceIso: string,
       untilIso: string,
+      sort: RunSortBy,
+      dir: SortDirection,
       silent = false
     ) => {
       const reqId = ++pageReqIdRef.current;
@@ -353,6 +473,8 @@ function RunsPageContent() {
           q: queryParam,
           since,
           until,
+          sortBy: sort === DEFAULT_SORT_BY ? undefined : sort,
+          desc: dir === 'desc',
         });
         if (reqId !== pageReqIdRef.current) return;
         setItems(page.items);
@@ -445,6 +567,8 @@ function RunsPageContent() {
           timeRange,
           customSince,
           customUntil,
+          sortBy,
+          sortDir,
           silent
         ),
         loadCounts(actorFilter, searchQuery, timeRange, customSince, customUntil),
@@ -472,6 +596,8 @@ function RunsPageContent() {
         timeRange,
         customSince,
         customUntil,
+        sortBy,
+        sortDir,
         /* silent */ true
       ),
       loadCounts(actorFilter, searchQuery, timeRange, customSince, customUntil).catch(() => {}),
@@ -510,6 +636,8 @@ function RunsPageContent() {
           timeRange,
           customSince,
           customUntil,
+          sortBy,
+          sortDir,
           true
         ),
         loadCounts(actorFilter, searchQuery, timeRange, customSince, customUntil),
@@ -569,6 +697,8 @@ function RunsPageContent() {
         timeRange,
         customSince,
         customUntil,
+        sortBy,
+        sortDir,
         true
       ),
       loadCounts(actorFilter, searchQuery, timeRange, customSince, customUntil),
@@ -602,6 +732,8 @@ function RunsPageContent() {
           timeRange,
           customSince,
           customUntil,
+          sortBy,
+          sortDir,
           true
         ),
         loadCounts(actorFilter, searchQuery, timeRange, customSince, customUntil),
@@ -657,6 +789,8 @@ function RunsPageContent() {
           timeRange,
           customSince,
           customUntil,
+          sortBy,
+          sortDir,
           true
         ),
         loadCounts(actorFilter, searchQuery, timeRange, customSince, customUntil),
@@ -742,14 +876,26 @@ function RunsPageContent() {
           searchQuery,
           timeRange,
           customSince,
-          customUntil
+          customUntil,
+          sortBy,
+          sortDir
         );
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [statusFilter, actorFilter, searchQuery, timeRange, customSince, customUntil, loadPage]);
+  }, [
+    statusFilter,
+    actorFilter,
+    searchQuery,
+    timeRange,
+    customSince,
+    customUntil,
+    sortBy,
+    sortDir,
+    loadPage,
+  ]);
 
   // Live updates: re-fetch the current page every POLL_RUNS_MS via pollTick.
   const pollTickRef = useRef(pollTick);
@@ -1089,15 +1235,72 @@ function RunsPageContent() {
             <table className="w-full text-[13px]">
               <thead>
                 <tr className="text-left font-mono text-[10px] tracking-widest text-muted-foreground uppercase border-b border-border">
-                  <th className="px-5 py-2 font-normal">Run</th>
-                  <th className="px-5 py-2 font-normal">Actor</th>
-                  <th className="px-5 py-2 font-normal">Status</th>
-                  <th className="px-5 py-2 font-normal">Duration</th>
-                  <th className="px-5 py-2 font-normal text-right">RAM</th>
-                  <th className="px-5 py-2 font-normal text-right">Bandwidth</th>
-                  <th className="px-5 py-2 font-normal text-right">Items</th>
-                  <th className="px-5 py-2 font-normal text-right">Cost</th>
-                  <th className="px-5 py-2 font-normal text-right">Started</th>
+                  <SortableHeader
+                    label="Run"
+                    column="id"
+                    activeColumn={sortBy}
+                    direction={sortDir}
+                    onSort={handleSort}
+                  />
+                  <SortableHeader
+                    label="Actor"
+                    column="actor"
+                    activeColumn={sortBy}
+                    direction={sortDir}
+                    onSort={handleSort}
+                  />
+                  <SortableHeader
+                    label="Status"
+                    column="status"
+                    activeColumn={sortBy}
+                    direction={sortDir}
+                    onSort={handleSort}
+                  />
+                  <SortableHeader
+                    label="Duration"
+                    column="duration"
+                    activeColumn={sortBy}
+                    direction={sortDir}
+                    onSort={handleSort}
+                  />
+                  <SortableHeader
+                    label="RAM"
+                    column="ram"
+                    activeColumn={sortBy}
+                    direction={sortDir}
+                    align="right"
+                    onSort={handleSort}
+                  />
+                  <SortableHeader
+                    label="Bandwidth"
+                    column="bandwidth"
+                    activeColumn={sortBy}
+                    direction={sortDir}
+                    align="right"
+                    onSort={handleSort}
+                  />
+                  <SortableHeader
+                    label="Items"
+                    column="items"
+                    activeColumn={sortBy}
+                    direction={sortDir}
+                    align="right"
+                    onSort={handleSort}
+                  />
+                  <th
+                    className="px-5 py-2 font-normal text-right"
+                    title="Computed per page from runner intervals"
+                  >
+                    Cost
+                  </th>
+                  <SortableHeader
+                    label="Started"
+                    column="createdAt"
+                    activeColumn={sortBy}
+                    direction={sortDir}
+                    align="right"
+                    onSort={handleSort}
+                  />
                   {/* Header-less actions column: cells render a rerun/abort
                       button only where applicable, always visible for touch. */}
                   <th className="px-2 py-2 font-normal w-10" aria-label="Actions" />
@@ -1289,7 +1492,9 @@ function RunsPageContent() {
                     searchQuery,
                     timeRange,
                     customSince,
-                    customUntil
+                    customUntil,
+                    sortBy,
+                    sortDir
                   )
                 }
                 disabled={!canPrev || loading}
@@ -1307,7 +1512,9 @@ function RunsPageContent() {
                     searchQuery,
                     timeRange,
                     customSince,
-                    customUntil
+                    customUntil,
+                    sortBy,
+                    sortDir
                   )
                 }
                 disabled={!canNext || loading}

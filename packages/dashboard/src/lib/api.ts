@@ -643,6 +643,17 @@ export async function getSystemResources(): Promise<SystemResources> {
 }
 
 // Runs
+export type RunSortBy =
+  | 'createdAt'
+  | 'startedAt'
+  | 'id'
+  | 'actor'
+  | 'status'
+  | 'duration'
+  | 'ram'
+  | 'bandwidth'
+  | 'items';
+
 export interface ListRunsParams {
   /** Single status or list of statuses (comma-joined for the API) */
   status?: Run['status'] | ReadonlyArray<Run['status']>;
@@ -653,11 +664,13 @@ export interface ListRunsParams {
   since?: string;
   /** ISO datetime — runs with created_at < until */
   until?: string;
+  /** Server-side sort column (default createdAt — newest to oldest when desc=true) */
+  sortBy?: RunSortBy;
   /** page size, default 50, max 200 */
   limit?: number;
   /** page offset, default 0 */
   offset?: number;
-  /** sort by created_at desc (default true) */
+  /** sort descending (default true — newest to oldest) */
   desc?: boolean;
 }
 
@@ -686,6 +699,7 @@ export async function listRuns(params: ListRunsParams = {}): Promise<RunsListPag
   if (trimmedQ) qs.set('q', trimmedQ);
   if (params.since) qs.set('since', params.since);
   if (params.until) qs.set('until', params.until);
+  if (params.sortBy) qs.set('sortBy', params.sortBy);
   if (params.limit !== undefined) qs.set('limit', String(params.limit));
   if (params.offset !== undefined) qs.set('offset', String(params.offset));
   if (params.desc !== undefined) qs.set('desc', String(params.desc));

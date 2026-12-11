@@ -17,6 +17,7 @@ import {
   AbortAllRunsBodySchema,
   RunsActorAnalyticsQuerySchema,
   type ListRunsQuery,
+  type RunSortBy,
 } from '@crawlee-cloud/contract';
 import { config } from '../config.js';
 import { computeYourCostUsd, hasRecordedPrice, type CostWindow } from '../lib/run-cost.js';
@@ -129,7 +130,8 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
    *              time while READY), both bounds inclusive — Apify's filters
    *   limit    = page size, default 50, max 200
    *   offset   = page offset, default 0
-   *   desc     = sort by created_at desc (default true). 'false'/'0' for asc.
+   *   sortBy   = createdAt|startedAt|id|actor|status|duration|ram|bandwidth|items (default createdAt)
+   *   desc     = sort descending (default true — newest to oldest). 'false'/'0' for asc.
    *
    * Returns Apify-shaped { data: { total, count, offset, limit, desc, items } }
    * where total is the *real* count of matching rows (not the page size).
@@ -1691,6 +1693,30 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
  * GET /v2/acts/:actorId/runs, so both list endpoints filter, paginate and
  * order identically. Scoped to `ws` (workspace/org) when provided, otherwise `userId`.
  */
+function buildRunsOrderBy(sortBy: RunSortBy, desc: boolean): string {
+  const dir = desc ? 'DESC' : 'ASC';
+  switch (sortBy) {
+    case 'createdAt':
+      return `r.created_at ${dir}, r.id ${dir}`;
+    case 'startedAt':
+      return `COALESCE(r.started_at, r.created_at) ${dir}, r.created_at ${dir}, r.id ${dir}`;
+    case 'id':
+      return `r.id ${dir}`;
+    case 'actor':
+      return `LOWER(COALESCE(NULLIF(a.title, ''), a.name, r.actor_id)) ${dir} NULLS LAST, r.created_at DESC, r.id DESC`;
+    case 'status':
+      return `r.status ${dir}, r.created_at DESC, r.id DESC`;
+    case 'duration':
+      return `CASE WHEN r.started_at IS NULL THEN NULL WHEN r.finished_at IS NOT NULL THEN GREATEST(0, EXTRACT(EPOCH FROM (r.finished_at - r.started_at))) WHEN r.status = 'RUNNING' THEN GREATEST(0, EXTRACT(EPOCH FROM (NOW() - r.started_at))) ELSE NULL END ${dir} NULLS LAST, r.created_at DESC, r.id DESC`;
+    case 'ram':
+      return `r.peak_memory_mb ${dir} NULLS LAST, r.memory_mbytes ${dir} NULLS LAST, r.created_at DESC, r.id DESC`;
+    case 'bandwidth':
+      return `CASE WHEN r.network_rx_bytes IS NULL AND r.network_tx_bytes IS NULL THEN NULL ELSE COALESCE(r.network_rx_bytes, 0) + COALESCE(r.network_tx_bytes, 0) END ${dir} NULLS LAST, r.created_at DESC, r.id DESC`;
+    case 'items':
+      return `d.item_count ${dir} NULLS LAST, r.created_at DESC, r.id DESC`;
+  }
+}
+
 export async function listRuns(userId: string, q: ListRunsQuery, ws?: WorkspaceScope) {
   const limit = q.limit ?? 50;
   const offset = q.offset ?? 0;
@@ -1729,8 +1755,11 @@ export async function listRuns(userId: string, q: ListRunsQuery, ws?: WorkspaceS
     where.push(`COALESCE(r.started_at, r.created_at) <= $${p++}`);
     params.push(q.startedBefore);
   }
+  const sortBy: RunSortBy = q.sortBy ?? 'createdAt';
   const hasSearch = Boolean(q.q && q.q.trim());
-  const actorJoin = hasSearch ? ' LEFT JOIN actors a ON a.id = r.actor_id' : '';
+  const countActorJoin = hasSearch ? ' LEFT JOIN actors a ON a.id = r.actor_id' : '';
+  const pageActorJoin =
+    hasSearch || sortBy === 'actor' ? ' LEFT JOIN actors a ON a.id = r.actor_id' : '';
   let whereSql = where.join(' AND ');
   if (hasSearch) {
     whereSql = appendSearchCondition(whereSql, params, q.q!, [
@@ -1742,15 +1771,17 @@ export async function listRuns(userId: string, q: ListRunsQuery, ws?: WorkspaceS
     p = params.length + 1;
   }
 
+  const orderBySql = buildRunsOrderBy(sortBy, desc);
+
   const [countResult, pageResult] = await Promise.all([
     query<{ total: string }>(
-      `SELECT COUNT(*)::text AS total FROM runs r${actorJoin} WHERE ${whereSql}`,
+      `SELECT COUNT(*)::text AS total FROM runs r${countActorJoin} WHERE ${whereSql}`,
       params
     ),
     query<RunRow>(
-      `${RUN_SELECT_WITH_DATASET_COUNT}${actorJoin ? `\n      ${actorJoin.trim()}` : ''}
+      `${RUN_SELECT_WITH_DATASET_COUNT}${pageActorJoin ? `\n      ${pageActorJoin.trim()}` : ''}
        WHERE ${whereSql}
-       ORDER BY r.created_at ${desc ? 'DESC' : 'ASC'}, r.id ${desc ? 'DESC' : 'ASC'}
+       ORDER BY ${orderBySql}
        LIMIT $${p++} OFFSET $${p++}`,
       [...params, limit, offset]
     ),

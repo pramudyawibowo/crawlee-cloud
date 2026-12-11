@@ -283,6 +283,69 @@ describe('Actor Runs Routes', () => {
       expect(countSql).not.toContain('ILIKE');
       expect(countParams).toEqual(['test-user-id']);
     });
+
+    it('sorts by actor name/title joining actors only on the page query when ?q= is absent', async () => {
+      mockEmptyPage();
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v2/actor-runs?sortBy=actor&desc=0',
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(JSON.parse(response.body).data.desc).toBe(false);
+      const [countSql] = mockQuery.mock.calls[0] as [string, unknown[]];
+      const [selectSql] = mockQuery.mock.calls[1] as [string, unknown[]];
+      expect(countSql).not.toContain('LEFT JOIN actors');
+      expect(selectSql).toContain('LEFT JOIN actors a ON a.id = r.actor_id');
+      expect(selectSql).toContain(
+        "ORDER BY LOWER(COALESCE(NULLIF(a.title, ''), a.name, r.actor_id)) ASC NULLS LAST, r.created_at DESC, r.id DESC"
+      );
+    });
+
+    it.each([
+      [
+        'startedAt',
+        '1',
+        'ORDER BY COALESCE(r.started_at, r.created_at) DESC, r.created_at DESC, r.id DESC',
+      ],
+      ['id', '0', 'ORDER BY r.id ASC'],
+      ['status', '0', 'ORDER BY r.status ASC, r.created_at DESC, r.id DESC'],
+      [
+        'duration',
+        '1',
+        "ORDER BY CASE WHEN r.started_at IS NULL THEN NULL WHEN r.finished_at IS NOT NULL THEN GREATEST(0, EXTRACT(EPOCH FROM (r.finished_at - r.started_at))) WHEN r.status = 'RUNNING' THEN GREATEST(0, EXTRACT(EPOCH FROM (NOW() - r.started_at))) ELSE NULL END DESC NULLS LAST, r.created_at DESC, r.id DESC",
+      ],
+      [
+        'ram',
+        '1',
+        'ORDER BY r.peak_memory_mb DESC NULLS LAST, r.memory_mbytes DESC NULLS LAST, r.created_at DESC, r.id DESC',
+      ],
+      [
+        'bandwidth',
+        '1',
+        'ORDER BY CASE WHEN r.network_rx_bytes IS NULL AND r.network_tx_bytes IS NULL THEN NULL ELSE COALESCE(r.network_rx_bytes, 0) + COALESCE(r.network_tx_bytes, 0) END DESC NULLS LAST, r.created_at DESC, r.id DESC',
+      ],
+      ['items', '1', 'ORDER BY d.item_count DESC NULLS LAST, r.created_at DESC, r.id DESC'],
+    ])('supports ?sortBy=%s&desc=%s', async (sortBy, desc, expectedOrderBy) => {
+      mockEmptyPage();
+      const response = await app.inject({
+        method: 'GET',
+        url: `/v2/actor-runs?sortBy=${sortBy}&desc=${desc}`,
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(pageSql()).toContain(expectedOrderBy);
+    });
+
+    it('rejects invalid sortBy values', async () => {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v2/actor-runs?sortBy=nonexistent',
+      });
+
+      expect(response.statusCode).toBe(500);
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
   });
 
   describe('GET /v2/actor-runs/stats', () => {

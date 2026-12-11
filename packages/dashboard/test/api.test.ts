@@ -371,6 +371,17 @@ describe('list querystring construction', () => {
     );
   });
 
+  it('serializes sortBy and desc when provided', async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse({ data: { items: [], total: 0, count: 0, offset: 0, limit: 50, desc: false } })
+    );
+
+    await listRuns({ sortBy: 'duration', desc: false });
+
+    const [url] = fetchMock.mock.calls[0] as [string];
+    expect(url).toBe('http://localhost:3000/v2/actor-runs?sortBy=duration&desc=false');
+  });
+
   it('omits the querystring entirely with no params', async () => {
     fetchMock.mockResolvedValue(
       jsonResponse({ data: { items: [], total: 0, count: 0, offset: 0, limit: 50, desc: true } })

@@ -28,6 +28,21 @@ export const TERMINAL_RUN_STATUSES: readonly RunStatus[] = [
   'ABORTED',
 ];
 
+/** Sortable columns for GET /v2/actor-runs and GET /v2/acts/:actorId/runs. */
+export const RUN_SORT_FIELDS = [
+  'createdAt',
+  'startedAt',
+  'id',
+  'actor',
+  'status',
+  'duration',
+  'ram',
+  'bandwidth',
+  'items',
+] as const;
+
+export type RunSortBy = (typeof RUN_SORT_FIELDS)[number];
+
 export const UpdateRunSchema = z.object({
   status: z.enum(RUN_STATUSES).optional(),
   statusMessage: z.string().max(1000).optional(),
@@ -75,6 +90,9 @@ export const ListRunsQuerySchema = z.object({
   // Independent of since/until; when both are sent, all bounds apply.
   startedAfter: z.string().datetime().optional(),
   startedBefore: z.string().datetime().optional(),
+  // Crawlee Cloud extension (dashboard): server-side column sorting.
+  // Absent defaults to `createdAt` (newest-first with `desc=true`).
+  sortBy: z.enum(RUN_SORT_FIELDS).optional(),
   limit: z.coerce.number().int().min(1).max(200).optional(),
   offset: z.coerce.number().int().min(0).max(1_000_000).optional(),
   // apify-client sends 1/0; absent defaults to newest-first.
