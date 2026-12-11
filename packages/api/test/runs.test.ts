@@ -704,6 +704,44 @@ describe('Actor Runs Routes', () => {
     });
   });
 
+  describe('GET /v2/actor-runs/active-by-actor', () => {
+    it('returns running and queued counts per actor scoped to the workspace', async () => {
+      mockQuery.mockResolvedValueOnce({
+        rows: [
+          { actor_id: 'actor-1', running: '3', queued: '10' },
+          { actor_id: 'actor-2', running: '0', queued: '2' },
+        ],
+      });
+
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v2/actor-runs/active-by-actor',
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(JSON.parse(response.body).data.items).toEqual([
+        { actorId: 'actor-1', running: 3, queued: 10 },
+        { actorId: 'actor-2', running: 0, queued: 2 },
+      ]);
+      const sql = (mockQuery.mock.calls[0]?.[0] as string) ?? '';
+      expect(sql).toContain("status IN ('READY', 'RUNNING')");
+      expect(sql).toContain('GROUP BY actor_id');
+      expect(mockQuery.mock.calls[0]?.[1]).toEqual(['test-user-id']);
+    });
+
+    it('returns an empty list when nothing is active', async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [] });
+
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v2/actor-runs/active-by-actor',
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(JSON.parse(response.body).data.items).toEqual([]);
+    });
+  });
+
   describe('POST /v2/actor-runs/abort-all', () => {
     it('aborts both RUNNING and READY runs and publishes run:abort only for RUNNING runs', async () => {
       mockQuery.mockResolvedValueOnce({

@@ -951,6 +951,19 @@ export interface AbortAllRunsResult {
   abortedRunIds: string[];
 }
 
+export interface ActiveRunsByActor {
+  actorId: string | null;
+  running: number;
+  queued: number;
+}
+
+export async function getActiveRunsByActor(): Promise<ActiveRunsByActor[]> {
+  const res = await fetchApi<{ data: { items: ActiveRunsByActor[] } }>(
+    '/v2/actor-runs/active-by-actor'
+  );
+  return res.data.items;
+}
+
 export async function abortAllRuns(options?: AbortAllRunsOptions): Promise<AbortAllRunsResult> {
   const res = await fetchApi<{ data: AbortAllRunsResult }>('/v2/actor-runs/abort-all', {
     method: 'POST',

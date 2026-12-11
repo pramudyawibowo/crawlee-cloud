@@ -396,6 +396,38 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
   });
 
   /**
+   * GET /v2/actor-runs/active-by-actor - RUNNING and READY counts per actor
+   * in the active workspace. Only actors with at least one active run appear.
+   */
+  fastify.get('/actor-runs/active-by-actor', async (request) => {
+    const ws = await getRequestWorkspace(request);
+    const params: unknown[] = [];
+    const wsWhere = buildWorkspaceWhere(ws, request.user!.id, params);
+
+    const result = await query<{ actor_id: string | null; running: string; queued: string }>(
+      `SELECT
+         actor_id,
+         COUNT(*) FILTER (WHERE status = 'RUNNING')::text AS running,
+         COUNT(*) FILTER (WHERE status = 'READY')::text AS queued
+       FROM runs
+       WHERE ${wsWhere} AND status IN ('READY', 'RUNNING')
+       GROUP BY actor_id
+       ORDER BY COUNT(*) DESC`,
+      params
+    );
+
+    return {
+      data: {
+        items: result.rows.map((row) => ({
+          actorId: row.actor_id,
+          running: parseInt(row.running, 10),
+          queued: parseInt(row.queued, 10),
+        })),
+      },
+    };
+  });
+
+  /**
    * POST /v2/actor-runs/abort-all - Abort all active (RUNNING and/or READY) runs
    * in the active workspace, optionally scoped to a single actor or status subset.
    *

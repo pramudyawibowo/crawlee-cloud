@@ -7,6 +7,7 @@ import {
   Ban,
   Calendar,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Database,
@@ -21,10 +22,11 @@ import { AppLink } from '@/components/app-link';
 import { StatusChip } from '@/components/ui/badge';
 import { CopyButton } from '@/components/ui/copy-button';
 import { TableSkeleton } from '@/components/ui/skeleton';
-import type { Actor, Run } from '@/lib/api';
+import type { ActiveRunsByActor, Actor, Run } from '@/lib/api';
 import {
   abortAllRuns,
   abortRun,
+  getActiveRunsByActor,
   getActors,
   getRunCosts,
   listRuns,
@@ -124,6 +126,32 @@ function CostCell({ cost }: { cost: RunCostSummary | null | undefined }) {
   return <span className="text-muted-foreground/40">—</span>;
 }
 
+function AbortMenuItem({
+  label,
+  running,
+  queued,
+  onSelect,
+}: {
+  label: string;
+  running: number;
+  queued: number;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={onSelect}
+      className="w-full px-3 py-2 flex items-center justify-between gap-3 text-left text-[12px] font-mono hover:bg-fail/10 hover:text-fail"
+    >
+      <span className="truncate">{label}</span>
+      <span className="shrink-0 text-[11px] text-muted-foreground">
+        {running} running · {queued} queued
+      </span>
+    </button>
+  );
+}
+
 function RunsPageContent() {
   const toast = useToast();
   const confirm = useConfirm();
@@ -172,6 +200,9 @@ function RunsPageContent() {
   // Bulk rerun progress; null = idle. Drives the header button's label.
   const [bulkRerun, setBulkRerun] = useState<{ done: number; total: number } | null>(null);
   const [abortingAll, setAbortingAll] = useState(false);
+  const [activeByActor, setActiveByActor] = useState<ActiveRunsByActor[]>([]);
+  const [abortMenuOpen, setAbortMenuOpen] = useState(false);
+  const abortMenuRef = useRef<HTMLDivElement>(null);
   const [abortingIds, setAbortingIds] = useState<Set<string>>(new Set());
   // Live 1s clock enabled only while at least one visible row is RUNNING
   // so elapsed durations tick smoothly without unnecessary re-renders.
@@ -193,6 +224,25 @@ function RunsPageContent() {
       return haystack.includes(q);
     });
   }, [items, actors, q]);
+
+  // Runs whose actor was deleted (actorId null) can only be reached via ALL.
+  const abortableActors = useMemo(
+    () => activeByActor.filter((a): a is ActiveRunsByActor & { actorId: string } => !!a.actorId),
+    [activeByActor]
+  );
+  const activeTotals = useMemo(
+    () =>
+      activeByActor.reduce(
+        (acc, a) => ({ running: acc.running + a.running, queued: acc.queued + a.queued }),
+        { running: 0, queued: 0 }
+      ),
+    [activeByActor]
+  );
+
+  function actorLabel(actorId: string) {
+    const actor = actors[actorId];
+    return actor ? actor.title || actor.name : actorId.slice(0, 12);
+  }
 
   const tzLabel = useMemo(() => getTimeZoneLabel(), []);
   const customFromInput = useMemo(() => isoToLocalInput(customSince), [customSince]);
@@ -354,6 +404,10 @@ function RunsPageContent() {
     setCounts(next);
   }
 
+  async function loadActiveByActor() {
+    setActiveByActor(await getActiveRunsByActor());
+  }
+
   async function loadActors() {
     const a = await getActors({ limit: FETCH_ALL_LIMIT });
     const map: Record<string, Actor> = {};
@@ -370,6 +424,7 @@ function RunsPageContent() {
         loadPage(statusFilter, offset, actorFilter, timeRange, customSince, customUntil, silent),
         loadCounts(actorFilter, timeRange, customSince, customUntil),
         loadActors(),
+        loadActiveByActor(),
       ]);
     } catch (err) {
       toast.error('Failed to refresh runs', {
@@ -383,15 +438,18 @@ function RunsPageContent() {
    * what the operator is actively watching — the runs page.
    */
   async function pollTick() {
-    await loadPage(
-      statusFilter,
-      offset,
-      actorFilter,
-      timeRange,
-      customSince,
-      customUntil,
-      /* silent */ true
-    );
+    await Promise.all([
+      loadPage(
+        statusFilter,
+        offset,
+        actorFilter,
+        timeRange,
+        customSince,
+        customUntil,
+        /* silent */ true
+      ),
+      loadActiveByActor().catch(() => {}),
+    ]);
   }
 
   /**
@@ -503,16 +561,18 @@ function RunsPageContent() {
     }
   }
 
-  async function handleAbortAll() {
-    const activeTotal = counts.running + counts.queued;
+  /** `target` null = ALL active runs in the workspace, otherwise one actor. */
+  async function handleAbortAll(target: ActiveRunsByActor | null) {
+    setAbortMenuOpen(false);
+    const { running, queued } = target ?? activeTotals;
+    const activeTotal = running + queued;
     if (abortingAll || activeTotal === 0) return;
     const parts = [
-      counts.running > 0 ? `${counts.running.toLocaleString()} running` : null,
-      counts.queued > 0 ? `${counts.queued.toLocaleString()} queued` : null,
+      running > 0 ? `${running.toLocaleString()} running` : null,
+      queued > 0 ? `${queued.toLocaleString()} queued` : null,
     ].filter(Boolean);
-    const scopedActor = actorFilter ? actors[actorFilter] : null;
-    const scopeLabel = scopedActor
-      ? `for actor "${scopedActor.title || scopedActor.name}"`
+    const scopeLabel = target?.actorId
+      ? `for actor "${actorLabel(target.actorId)}"`
       : 'in the current workspace';
     const ok = await confirm({
       tone: 'danger',
@@ -523,7 +583,7 @@ function RunsPageContent() {
     if (!ok) return;
     setAbortingAll(true);
     try {
-      const res = await abortAllRuns(actorFilter ? { actorId: actorFilter } : undefined);
+      const res = await abortAllRuns(target?.actorId ? { actorId: target.actorId } : undefined);
       if (res.abortedCount === 0) {
         toast.info('No active runs to abort');
       } else {
@@ -534,6 +594,7 @@ function RunsPageContent() {
       await Promise.all([
         loadPage(statusFilter, offset, actorFilter, timeRange, customSince, customUntil, true),
         loadCounts(actorFilter, timeRange, customSince, customUntil),
+        loadActiveByActor(),
       ]);
     } catch (err) {
       toast.error('Failed to abort runs', { description: (err as Error).message });
@@ -562,6 +623,30 @@ function RunsPageContent() {
       alive = false;
     };
   }, [toast]);
+
+  useEffect(() => {
+    getActiveRunsByActor()
+      .then(setActiveByActor)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!abortMenuOpen) return;
+    function handleClickOutside(e: MouseEvent) {
+      if (abortMenuRef.current && !abortMenuRef.current.contains(e.target as Node)) {
+        setAbortMenuOpen(false);
+      }
+    }
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setAbortMenuOpen(false);
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [abortMenuOpen]);
 
   // Reload status chip counts whenever the actor or time filter changes.
   useEffect(() => {
@@ -645,7 +730,7 @@ function RunsPageContent() {
   const canNext = offset + PAGE_SIZE < total;
 
   const rerunnableOnPage = bulkRerunTargets(filtered, rerunDoneIds, rerunningIds).length;
-  const activeCount = counts.running + counts.queued;
+  const activeCount = activeTotals.running + activeTotals.queued;
   const hasActiveFilters = statusFilter !== 'all' || Boolean(actorFilter) || timeRange !== 'all';
 
   return (
@@ -676,19 +761,47 @@ function RunsPageContent() {
             <RotateCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} /> refresh
           </button>
           {activeCount > 0 && (
-            <button
-              type="button"
-              onClick={() => void handleAbortAll()}
-              disabled={abortingAll || loading}
-              className="h-8 px-3 inline-flex items-center gap-1.5 text-[12px] font-mono uppercase tracking-wider border border-fail/40 text-fail hover:bg-fail/10 rounded-sm disabled:opacity-50"
-            >
-              {abortingAll ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Ban className="h-3.5 w-3.5" />
+            <div ref={abortMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setAbortMenuOpen((o) => !o)}
+                disabled={abortingAll || loading}
+                aria-haspopup="menu"
+                aria-expanded={abortMenuOpen}
+                className="h-8 px-3 inline-flex items-center gap-1.5 text-[12px] font-mono uppercase tracking-wider border border-fail/40 text-fail hover:bg-fail/10 rounded-sm disabled:opacity-50"
+              >
+                {abortingAll ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Ban className="h-3.5 w-3.5" />
+                )}
+                {abortingAll ? 'aborting...' : `abort (${activeCount.toLocaleString()})`}
+                <ChevronDown className="h-3.5 w-3.5" />
+              </button>
+              {abortMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 top-full mt-1 z-20 w-80 max-h-80 overflow-y-auto rounded-sm border border-border bg-card shadow-lg py-1"
+                >
+                  <AbortMenuItem
+                    label="ALL"
+                    running={activeTotals.running}
+                    queued={activeTotals.queued}
+                    onSelect={() => void handleAbortAll(null)}
+                  />
+                  {abortableActors.length > 0 && <div className="my-1 border-t border-border" />}
+                  {abortableActors.map((a) => (
+                    <AbortMenuItem
+                      key={a.actorId}
+                      label={actorLabel(a.actorId)}
+                      running={a.running}
+                      queued={a.queued}
+                      onSelect={() => void handleAbortAll(a)}
+                    />
+                  ))}
+                </div>
               )}
-              {abortingAll ? 'aborting...' : `abort all (${activeCount.toLocaleString()})`}
-            </button>
+            </div>
           )}
           {statusFilter === 'failed' && rerunnableOnPage > 0 && (
             <button
