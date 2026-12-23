@@ -61,6 +61,7 @@ const createActorRow = (overrides = {}) => ({
   title: 'Test Actor',
   description: 'A test actor',
   default_run_options: null,
+  max_concurrent_runs: null,
   priority: false,
   proxy_password_encrypted: null,
   created_at: new Date(),
@@ -299,6 +300,37 @@ describe('Actor Routes', () => {
       expect(updateCall[1]).toContain(true); // existing priority=true carried forward
     });
 
+    it('persists maxConcurrentRuns on create and preserves it on upsert when omitted', async () => {
+      mockQuery
+        .mockResolvedValueOnce({ rows: [] }) // not found
+        .mockResolvedValueOnce({ rows: [createActorRow({ max_concurrent_runs: 3 })] });
+
+      const createRes = await app.inject({
+        method: 'POST',
+        url: '/v2/acts',
+        payload: { name: 'test-actor', maxConcurrentRuns: 3 },
+      });
+      expect(createRes.statusCode).toBe(201);
+      expect(JSON.parse(createRes.body).data.maxConcurrentRuns).toBe(3);
+
+      mockQuery.mockReset();
+      mockQuery
+        .mockResolvedValueOnce({ rows: [createActorRow({ max_concurrent_runs: 3 })] })
+        .mockResolvedValueOnce({
+          rows: [createActorRow({ max_concurrent_runs: 3, title: 'Updated' })],
+        });
+
+      const upsertRes = await app.inject({
+        method: 'POST',
+        url: '/v2/acts',
+        payload: { name: 'test-actor', title: 'Updated' },
+      });
+      expect(upsertRes.statusCode).toBe(200);
+      expect(JSON.parse(upsertRes.body).data.maxConcurrentRuns).toBe(3);
+      const updateCall = mockQuery.mock.calls[1] as [string, unknown[]];
+      expect(updateCall[1]).toContain(3);
+    });
+
     it('should accept image and envVars in defaultRunOptions', async () => {
       const defaultRunOptions = {
         image: 'ghcr.io/example/repo/actor-foo:latest',
@@ -527,6 +559,46 @@ describe('Actor Routes', () => {
       const updateCall = mockQuery.mock.calls[1] as [string, unknown[]];
       expect(updateCall[0]).toMatch(/priority = \$/);
       expect(updateCall[1]).toContain(true);
+    });
+
+    it('should persist and clear maxConcurrentRuns on update, and reject values below 1', async () => {
+      mockQuery
+        .mockResolvedValueOnce({ rows: [createActorRow()] })
+        .mockResolvedValueOnce({ rows: [createActorRow({ max_concurrent_runs: 2 })] });
+
+      const setRes = await app.inject({
+        method: 'PUT',
+        url: '/v2/acts/actor-1',
+        payload: { maxConcurrentRuns: 2 },
+      });
+      expect(setRes.statusCode).toBe(200);
+      expect(JSON.parse(setRes.body).data.maxConcurrentRuns).toBe(2);
+      const setCall = mockQuery.mock.calls[1] as [string, unknown[]];
+      expect(setCall[0]).toMatch(/max_concurrent_runs = \$/);
+      expect(setCall[1]).toContain(2);
+
+      mockQuery.mockReset();
+      mockQuery
+        .mockResolvedValueOnce({ rows: [createActorRow({ max_concurrent_runs: 2 })] })
+        .mockResolvedValueOnce({ rows: [createActorRow({ max_concurrent_runs: null })] });
+
+      const clearRes = await app.inject({
+        method: 'PUT',
+        url: '/v2/acts/actor-1',
+        payload: { maxConcurrentRuns: null },
+      });
+      expect(clearRes.statusCode).toBe(200);
+      expect(JSON.parse(clearRes.body).data.maxConcurrentRuns).toBeNull();
+      const clearCall = mockQuery.mock.calls[1] as [string, unknown[]];
+      expect(clearCall[0]).toMatch(/max_concurrent_runs = \$/);
+      expect(clearCall[1]).toContain(null);
+
+      const invalidRes = await app.inject({
+        method: 'PUT',
+        url: '/v2/acts/actor-1',
+        payload: { maxConcurrentRuns: 0 },
+      });
+      expect(invalidRes.statusCode).toBe(400);
     });
 
     it('should persist defaultRunOptions on update', async () => {

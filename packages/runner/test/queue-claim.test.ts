@@ -132,6 +132,20 @@ describe('claimNextRun', () => {
     const sql = pool.query.mock.calls[0][0] as string;
     expect(sql).toMatch(/ORDER BY priority DESC, created_at ASC/);
   });
+
+  it('enforces per-actor max_concurrent_runs and excludes capped actors from starvation drain', async () => {
+    const pool = mockPool([{ id: 'run-1', status: 'RUNNING' }]);
+
+    await claimNextRun(pool as never, 1096);
+
+    const sql = pool.query.mock.calls[0][0] as string;
+    expect(sql).toMatch(/a\.max_concurrent_runs IS NOT NULL/);
+    expect(sql).toMatch(/running\.actor_id = runs\.actor_id/);
+    expect(sql).toMatch(
+      /pg_try_advisory_xact_lock\(hashtextextended\('actor-concurrency:' \|\| a\.id, 0\)\)/
+    );
+    expect(sql).toMatch(/sa\.id = starved\.actor_id/);
+  });
 });
 
 describe('processNextRun', () => {

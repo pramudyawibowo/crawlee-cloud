@@ -692,6 +692,7 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
       'crawlee-cloud.run-id': runId,
       'crawlee-cloud.actor-id': actorId,
       'crawlee-cloud.memory-mb': String(memoryMb),
+      'crawlee-cloud.runner-id': config.runnerId,
     },
   });
 
@@ -724,6 +725,26 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
   // Start container
   await container.start();
   console.log(`[${runId}] Container started`);
+
+  return monitorContainer({
+    container,
+    runId,
+    memoryMb,
+    startedAt,
+    timeoutMs: timeoutSecs * 1000,
+    flushLogs,
+  });
+}
+
+async function monitorContainer(params: {
+  container: Docker.Container;
+  runId: string;
+  memoryMb: number;
+  startedAt: Date;
+  timeoutMs: number;
+  flushLogs: (timeoutMs: number) => Promise<void>;
+}): Promise<RunResult> {
+  const { container, runId, memoryMb, startedAt, timeoutMs, flushLogs } = params;
 
   // Peak working-set sampling for per-actor right-sizing. Guard against
   // overlapping `container.stats({ stream: false })` calls: Docker's
@@ -784,15 +805,26 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
   // Wait for completion with timeout
   let exitCode = 0;
 
-  const waited = await waitWithTimeout(
-    container.wait() as Promise<{ StatusCode: number }>,
-    timeoutSecs * 1000
-  ).finally(() => {
+  let timedOut = timeoutMs <= 0;
+  if (!timedOut) {
+    const waited = await waitWithTimeout(
+      container.wait() as Promise<{ StatusCode: number }>,
+      timeoutMs
+    ).finally(() => {
+      statsStopped = true;
+      clearInterval(statsTimer);
+    });
+    if (waited.timedOut) {
+      timedOut = true;
+    } else {
+      exitCode = waited.value.StatusCode;
+    }
+  } else {
     statsStopped = true;
     clearInterval(statsTimer);
-  });
+  }
 
-  if (waited.timedOut) {
+  if (timedOut) {
     console.log(`[${runId}] Container timed out, stopping...`);
     await writeLifecycleLog(runId, 'WARN', 'Container execution timed out');
     try {
@@ -804,8 +836,6 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
       console.warn(`[${runId}] Stop after timeout failed: ${(err as Error).message}`);
     }
     exitCode = 143; // SIGTERM
-  } else {
-    exitCode = waited.value.StatusCode;
   }
 
   const finishedAt = new Date();
@@ -837,6 +867,25 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
     `Container finished with exit code ${String(exitCode)}${oomKilled ? ' (OOM-killed)' : ''}`
   );
 
+  await removeContainerBestEffort(container, runId);
+
+  console.log(`[${runId}] Finished with exit code ${String(exitCode)}`);
+
+  return {
+    exitCode,
+    startedAt,
+    peakMemoryMb,
+    networkRxBytes,
+    networkTxBytes,
+    finishedAt,
+    oomKilled,
+  };
+}
+
+async function removeContainerBestEffort(
+  container: Docker.Container,
+  runId: string
+): Promise<void> {
   // Remove container. Best-effort: between wait() and here the container
   // sits in 'exited' state, where the 30-minute cleanup sweep can remove
   // it first. A 404/409 from that race must not escape — it would land in
@@ -856,18 +905,85 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
       `[${runId}] Container remove failed (already removed?): ${(err as Error).message}`
     );
   }
+}
 
-  console.log(`[${runId}] Finished with exit code ${String(exitCode)}`);
+/**
+ * Re-attach to a surviving actor container (or inspect & clean up an already
+ * exited one) after a runner restart so runs neither stay stuck in RUNNING
+ * nor lose their real exit code / OOM state.
+ */
+export async function recoverOrAdoptContainer(params: {
+  containerId: string;
+  runId: string;
+  memoryMb: number;
+  startedAt: Date;
+  timeoutSecs: number;
+  isAborted?: () => boolean;
+}): Promise<RunResult> {
+  const { containerId, runId, memoryMb, startedAt, timeoutSecs, isAborted } = params;
+  const container = docker.getContainer(containerId);
+  const inspected = await container.inspect();
+  const state = inspected.State;
 
-  return {
-    exitCode,
+  if (!state?.Running && state?.Status !== 'created' && state?.Status !== 'restarting') {
+    const exitCode = typeof state?.ExitCode === 'number' ? state.ExitCode : 1;
+    const oomKilled = state?.OOMKilled === true;
+    const finishedRaw = state?.FinishedAt;
+    const finishedAt =
+      finishedRaw && !finishedRaw.startsWith('0001-') ? new Date(finishedRaw) : new Date();
+
+    await writeLifecycleLog(
+      runId,
+      exitCode === 0 ? 'INFO' : 'ERROR',
+      `Container finished with exit code ${String(exitCode)}${oomKilled ? ' (OOM-killed)' : ''} (recovered after runner restart)`
+    );
+    await removeContainerBestEffort(container, runId);
+
+    return {
+      exitCode,
+      startedAt,
+      finishedAt,
+      oomKilled,
+      peakMemoryMb: null,
+      networkRxBytes: null,
+      networkTxBytes: null,
+    };
+  }
+
+  if (isAborted?.()) {
+    await stopRun(runId);
+    await removeContainerBestEffort(container, runId);
+    return {
+      exitCode: 137,
+      startedAt,
+      finishedAt: new Date(),
+      oomKilled: false,
+      peakMemoryMb: null,
+      networkRxBytes: null,
+      networkTxBytes: null,
+    };
+  }
+
+  const flushLogs = await streamLogs(container, runId);
+  if (state?.Status === 'created') {
+    await container.start();
+    console.log(`[${runId}] Started recovered created container ${containerId}`);
+  } else {
+    console.log(`[${runId}] Re-attached to running container ${containerId}`);
+    await writeLifecycleLog(runId, 'INFO', 'Runner restarted; re-attached to running container');
+  }
+
+  const elapsedMs = Math.max(0, Date.now() - startedAt.getTime());
+  const remainingMs = Math.max(0, timeoutSecs * 1000 - elapsedMs);
+
+  return monitorContainer({
+    container,
+    runId,
+    memoryMb,
     startedAt,
-    peakMemoryMb,
-    networkRxBytes,
-    networkTxBytes,
-    finishedAt,
-    oomKilled,
-  };
+    timeoutMs: remainingMs,
+    flushLogs,
+  });
 }
 
 /** Registry auth for docker pull, resolved per image (see registry-auth.ts). */
@@ -1664,6 +1780,81 @@ export async function getDockerHostId(): Promise<string | null> {
   return cachedDockerHostId;
 }
 
+export interface ActorContainerSnapshot {
+  containerId: string;
+  runId: string;
+  state: string;
+  memoryMb: number;
+  runnerId?: string;
+}
+
+async function resolveContainerMemoryMb(
+  containerInfo: Docker.ContainerInfo,
+  fallbackMemoryMb: number
+): Promise<number> {
+  const labelMemRaw = containerInfo.Labels?.['crawlee-cloud.memory-mb'];
+  const labelMem = labelMemRaw ? Number(labelMemRaw) : NaN;
+  if (Number.isFinite(labelMem) && labelMem > 0) {
+    return Math.round(labelMem);
+  }
+  const cached = containerMemoryCache.get(containerInfo.Id);
+  if (cached !== undefined) return cached;
+
+  let memMb = fallbackMemoryMb;
+  try {
+    const inspected = await docker.getContainer(containerInfo.Id).inspect();
+    const hostMemBytes = inspected.HostConfig?.Memory;
+    if (typeof hostMemBytes === 'number' && hostMemBytes > 0) {
+      memMb = Math.max(1, Math.round(hostMemBytes / (1024 * 1024)));
+    }
+  } catch {
+    // Container may have exited mid-inspect; use fallback
+  }
+  containerMemoryCache.set(containerInfo.Id, memMb);
+  return memMb;
+}
+
+/**
+ * Snapshot of all actor containers (running, created, restarting, exited, dead)
+ * on this Docker host, used during startup/periodic recovery so exited containers
+ * retain their real exit codes and running containers can be adopted.
+ */
+export async function listAllActorContainers(
+  fallbackMemoryMb: number = config.defaultMemoryMb
+): Promise<ActorContainerSnapshot[]> {
+  const containers = await docker.listContainers({
+    all: true,
+    filters: {
+      label: ['crawlee-cloud.run-id'],
+    },
+  });
+
+  const liveIds = new Set<string>();
+  const snapshots: ActorContainerSnapshot[] = [];
+
+  for (const containerInfo of containers) {
+    liveIds.add(containerInfo.Id);
+    const runId = containerInfo.Labels?.['crawlee-cloud.run-id'];
+    if (!runId) continue;
+    const memoryMb = await resolveContainerMemoryMb(containerInfo, fallbackMemoryMb);
+    snapshots.push({
+      containerId: containerInfo.Id,
+      runId,
+      state: containerInfo.State ?? 'unknown',
+      memoryMb,
+      ...(containerInfo.Labels?.['crawlee-cloud.runner-id']
+        ? { runnerId: containerInfo.Labels['crawlee-cloud.runner-id'] }
+        : {}),
+    });
+  }
+
+  for (const cachedId of containerMemoryCache.keys()) {
+    if (!liveIds.has(cachedId)) containerMemoryCache.delete(cachedId);
+  }
+
+  return snapshots;
+}
+
 /**
  * Snapshot of all live actor containers (running, created, restarting) on this
  * Docker host, keyed by runId with their effective memory limit in MB.
@@ -1692,31 +1883,7 @@ export async function getHostActorContainerOccupancy(
     const runId = containerInfo.Labels?.['crawlee-cloud.run-id'];
     if (!runId) continue;
 
-    const labelMemRaw = containerInfo.Labels?.['crawlee-cloud.memory-mb'];
-    const labelMem = labelMemRaw ? Number(labelMemRaw) : NaN;
-    let memMb: number;
-
-    if (Number.isFinite(labelMem) && labelMem > 0) {
-      memMb = Math.round(labelMem);
-    } else {
-      const cached = containerMemoryCache.get(containerInfo.Id);
-      if (cached !== undefined) {
-        memMb = cached;
-      } else {
-        memMb = fallbackMemoryMb;
-        try {
-          const inspected = await docker.getContainer(containerInfo.Id).inspect();
-          const hostMemBytes = inspected.HostConfig?.Memory;
-          if (typeof hostMemBytes === 'number' && hostMemBytes > 0) {
-            memMb = Math.max(1, Math.round(hostMemBytes / (1024 * 1024)));
-          }
-        } catch {
-          // Container may have exited mid-inspect; use fallback
-        }
-        containerMemoryCache.set(containerInfo.Id, memMb);
-      }
-    }
-
+    const memMb = await resolveContainerMemoryMb(containerInfo, fallbackMemoryMb);
     const prev = occupancy.get(runId);
     occupancy.set(runId, prev === undefined ? memMb : Math.max(prev, memMb));
   }

@@ -116,6 +116,8 @@ export interface Actor {
   defaultRunOptions?: ActorDefaultRunOptions;
   maxRetries?: number;
   retryDelaySecs?: number;
+  /** Optional cap on simultaneous RUNNING runs for this actor (null = unlimited). */
+  maxConcurrentRuns?: number | null;
   /** When true, every run created for this actor always skips ahead of the non-priority queue. */
   priority?: boolean;
   hasProxyOverride: boolean;
@@ -1239,6 +1241,7 @@ export async function updateActor(
     defaultRunOptions: ActorDefaultRunOptions;
     maxRetries: number;
     retryDelaySecs: number;
+    maxConcurrentRuns: number | null;
     priority: boolean;
     proxyPassword: string | null;
   }>

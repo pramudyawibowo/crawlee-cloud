@@ -32,6 +32,7 @@ export interface ActorRow {
   default_run_options: Record<string, unknown> | null;
   max_retries: number;
   retry_delay_secs: number;
+  max_concurrent_runs?: number | null;
   priority?: boolean;
   proxy_password_encrypted: string | null;
   created_at: Date;

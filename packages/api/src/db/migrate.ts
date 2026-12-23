@@ -330,6 +330,12 @@ ALTER TABLE actors ADD COLUMN IF NOT EXISTS retry_delay_secs INTEGER DEFAULT 60;
 -- skips ahead of the non-priority queue, with no per-run opt-in needed.
 ALTER TABLE actors ADD COLUMN IF NOT EXISTS priority BOOLEAN NOT NULL DEFAULT FALSE;
 
+-- Optional per-actor cap on simultaneous RUNNING runs (NULL = unlimited).
+-- Enforced atomically in the runner's claimNextRun (packages/runner/src/queue.ts).
+ALTER TABLE actors ADD COLUMN IF NOT EXISTS max_concurrent_runs INTEGER;
+CREATE INDEX IF NOT EXISTS idx_runs_actor_running
+  ON runs(actor_id) WHERE status = 'RUNNING';
+
 -- Add retry/scheduling columns to runs table
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS retry_count INTEGER DEFAULT 0;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS origin_run_id VARCHAR(21);

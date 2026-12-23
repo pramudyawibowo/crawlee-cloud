@@ -15,6 +15,7 @@ import {
   processNextRun,
   queryWithRetry,
   reconcileOrphanedRuns,
+  recoverHostActorContainers,
   getActiveRunCount,
   type RunJob,
 } from '../src/queue.js';
@@ -300,6 +301,143 @@ describe('reconcileOrphanedRuns', () => {
 
     expect(failed).toEqual([]);
     expect(queryMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reconciles dead prior runner containers on the same Docker host even when runner_id changed', async () => {
+    const now = Date.now();
+    const queryMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: 'run-old-container',
+            runner_id: 'old-container-id',
+            runner_provider: 'local-docker',
+            started_at: new Date(now - 5_000),
+          },
+          {
+            id: 'run-live-sibling',
+            runner_id: 'live-sibling-id',
+            runner_provider: 'local-docker',
+            started_at: new Date(now - 120_000),
+          },
+          {
+            id: 'run-other-vm',
+            runner_id: 'remote-droplet-id',
+            runner_provider: 'digitalocean',
+            started_at: new Date(now - 120_000),
+          },
+          {
+            id: 'run-legacy-local',
+            runner_id: 'legacy-local-id',
+            runner_provider: 'local-docker',
+            started_at: new Date(now - 100_000),
+          },
+          {
+            id: 'run-legacy-fresh',
+            runner_id: 'fresh-local-id',
+            runner_provider: 'local-docker',
+            started_at: new Date(now - 10_000),
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        rows: [
+          { id: 'run-old-container', actor_id: 'a1' },
+          { id: 'run-legacy-local', actor_id: 'a1' },
+        ],
+      });
+
+    const onReconciledRun = vi.fn().mockResolvedValue(undefined);
+    const failed = await reconcileOrphanedRuns(
+      { query: queryMock },
+      new Set(),
+      new Set(),
+      'new-container-id',
+      {
+        dockerHostId: 'host-1',
+        liveHeartbeatRunnerIds: new Set(['live-sibling-id']),
+        runnerHostMap: new Map([
+          ['old-container-id', 'host-1'],
+          ['live-sibling-id', 'host-1'],
+          ['remote-droplet-id', 'host-2'],
+        ]),
+        now,
+        onReconciledRun,
+      }
+    );
+
+    expect(failed).toEqual(['run-old-container', 'run-legacy-local']);
+    expect(queryMock.mock.calls[1][1]).toEqual([['run-old-container', 'run-legacy-local']]);
+    expect(onReconciledRun).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('recoverHostActorContainers', () => {
+  it('adopts running containers, recovers exited containers, stops aborted ones, and skips live siblings', async () => {
+    const queryMock = vi.fn(async (_sql: string, params?: unknown[]) => {
+      const id = params?.[0];
+      if (id === 'run-running')
+        return { rows: [{ ...claimRow('run-running'), status: 'RUNNING' }] };
+      if (id === 'run-exited') return { rows: [{ ...claimRow('run-exited'), status: 'RUNNING' }] };
+      if (id === 'run-aborted')
+        return { rows: [{ ...claimRow('run-aborted'), status: 'ABORTED' }] };
+      return { rows: [] };
+    });
+
+    const adoptContainer = vi.fn().mockResolvedValue(undefined);
+    const recoverExitedContainer = vi.fn().mockResolvedValue(undefined);
+    const stopOrphanContainer = vi.fn().mockResolvedValue(undefined);
+
+    const res = await recoverHostActorContainers({
+      db: { query: queryMock },
+      getSiblingState: async () => ({
+        liveHeartbeatRunnerIds: new Set(['live-sibling']),
+        liveSiblingRunIds: new Set(['run-sibling-owned']),
+      }),
+      listContainers: async () => [
+        {
+          containerId: 'c1',
+          runId: 'run-running',
+          state: 'running',
+          memoryMb: 900,
+          runnerId: 'old-runner',
+        },
+        {
+          containerId: 'c2',
+          runId: 'run-exited',
+          state: 'exited',
+          memoryMb: 900,
+          runnerId: 'old-runner',
+        },
+        {
+          containerId: 'c3',
+          runId: 'run-aborted',
+          state: 'running',
+          memoryMb: 900,
+          runnerId: 'old-runner',
+        },
+        {
+          containerId: 'c4',
+          runId: 'run-sibling-owned',
+          state: 'running',
+          memoryMb: 900,
+          runnerId: 'live-sibling',
+        },
+      ],
+      adoptContainer,
+      recoverExitedContainer,
+      stopOrphanContainer,
+    });
+
+    expect(res).toEqual({
+      adopted: ['run-running'],
+      recovered: ['run-exited'],
+      stopped: ['run-aborted'],
+    });
+    expect(adoptContainer).toHaveBeenCalledTimes(1);
+    expect(recoverExitedContainer).toHaveBeenCalledTimes(1);
+    expect(stopOrphanContainer).toHaveBeenCalledWith('run-aborted');
   });
 });
 

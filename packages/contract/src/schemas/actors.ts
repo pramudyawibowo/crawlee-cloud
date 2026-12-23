@@ -147,6 +147,9 @@ export const CreateActorSchema = z.object({
     .optional(),
   maxRetries: z.number().int().min(0).max(10).optional(),
   retryDelaySecs: z.number().int().min(1).max(3600).optional(),
+  // Optional per-actor cap on simultaneous RUNNING runs; null clears the cap
+  // (unlimited), undefined leaves an existing actor's setting alone on update.
+  maxConcurrentRuns: z.number().int().min(1).max(1000).nullable().optional(),
   // When true, every run created for this actor is always stamped
   // priority=true (see POST /v2/acts/:actorId/runs) — no per-run flag
   // needed. Unset on update leaves the actor's existing setting alone.

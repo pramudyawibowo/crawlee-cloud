@@ -10,6 +10,7 @@ import { nanoid } from 'nanoid';
 import { config } from './config.js';
 import {
   executeRun,
+  recoverOrAdoptContainer,
   buildActorEnv,
   mergeActorEnv,
   stopRun,
@@ -19,6 +20,9 @@ import {
   invalidateImagePullCache,
   getDockerHostId,
   getHostActorContainerOccupancy,
+  listAllActorContainers,
+  type ActorContainerSnapshot,
+  type RunResult,
 } from './docker.js';
 import {
   applyExecutionSettings,
@@ -27,7 +31,12 @@ import {
   getEffectiveMaxConcurrentRuns,
   refreshExecutionSettings,
 } from './runtime-settings.js';
-import { getAvailableMemoryMb, getDiskUsageRatio } from './heartbeat.js';
+import {
+  clearHeartbeat,
+  getAllHeartbeats,
+  getAvailableMemoryMb,
+  getDiskUsageRatio,
+} from './heartbeat.js';
 import { logClientErrors, logPoolErrors } from './client-errors.js';
 import { applyWebhookTemplate } from './webhook-template.js';
 import { resolveProxy, type ResolvedProxy } from './proxy-resolver.js';
@@ -130,6 +139,8 @@ export interface RunJob {
   exit_code?: number | null;
   build_id?: string | null;
   build_number?: string | null;
+  runner_id?: string | null;
+  runner_provider?: string | null;
   stats_json?: {
     inputBodyLen?: number;
     restartCount?: number;
@@ -159,6 +170,7 @@ let activeRuns = 0;
 let shuttingDown = false;
 let runnerApiKey: string | null = null;
 const activeRunIds = new Set<string>();
+const recoveringRunIds = new Set<string>();
 // Runs aborted via run:abort whose container may not exist yet (image
 // pull in progress). executeRun checks this after the pull, before
 // starting the container — stopRun alone can't cover that window.
@@ -178,6 +190,9 @@ let dockerHostId: string | null = null;
 
 const HOST_CLAIMS_TTL_SECS = 90;
 const HOST_CLAIM_LOCK_TTL_MS = 5000;
+const RUNNER_HOST_PREFIX = 'runner:host:';
+const RUNNER_HOST_TTL_SECS = 7 * 24 * 3600;
+const ORPHAN_LOCAL_PICKUP_GRACE_MS = 90_000;
 const RELEASE_LOCK_LUA =
   "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
@@ -338,34 +353,158 @@ export async function queryWithRetry<T>(
   throw lastErr;
 }
 
+async function publishRunnerHostMapping(): Promise<void> {
+  if (!redis || !dockerHostId) return;
+  try {
+    await redis.set(
+      `${RUNNER_HOST_PREFIX}${config.runnerId}`,
+      dockerHostId,
+      'EX',
+      RUNNER_HOST_TTL_SECS
+    );
+  } catch (err) {
+    console.warn(`[Runner] Failed to publish runner host mapping: ${(err as Error).message}`);
+  }
+}
+
 /**
- * Mark DB rows stamped with THIS runner's runner_id as FAILED if they are still
- * RUNNING in PostgreSQL, not tracked in this process, AND have no live Docker
- * container on this host (e.g. runner restarted after container exited).
+ * Best-effort cleanup of this runner's ephemeral Redis presence keys on
+ * shutdown so a replacement runner container on the same host does not have
+ * to wait for the 90s TTL to adopt or reconcile its runs.
+ */
+export async function cleanupRunnerPresence(): Promise<void> {
+  if (!redis) return;
+  const tasks: Promise<unknown>[] = [clearHeartbeat(redis, config.runnerId)];
+  if (dockerHostId) {
+    tasks.push(redis.del(hostClaimsKey(dockerHostId)).catch(() => undefined));
+  }
+  await Promise.race([Promise.allSettled(tasks), sleep(2000)]);
+}
+
+async function readLiveSiblingState(): Promise<{
+  liveHeartbeatRunnerIds: Set<string>;
+  liveSiblingRunIds: Set<string>;
+} | null> {
+  if (!redis) return null;
+  try {
+    const [heartbeats, siblingClaims] = await Promise.all([
+      getAllHeartbeats(redis),
+      dockerHostId ? readSiblingHostClaims() : Promise.resolve(new Map<string, number>()),
+    ]);
+    const liveHeartbeatRunnerIds = new Set<string>();
+    const liveSiblingRunIds = new Set<string>();
+
+    for (const hb of heartbeats) {
+      if (!hb.runnerId || hb.runnerId === config.runnerId) continue;
+      liveHeartbeatRunnerIds.add(hb.runnerId);
+      if (Array.isArray(hb.runIds)) {
+        for (const id of hb.runIds) {
+          if (typeof id === 'string') liveSiblingRunIds.add(id);
+        }
+      }
+    }
+    if (siblingClaims) {
+      for (const runId of siblingClaims.keys()) {
+        liveSiblingRunIds.add(runId);
+      }
+    }
+    return { liveHeartbeatRunnerIds, liveSiblingRunIds };
+  } catch (err) {
+    console.warn(`[Runner] Failed to read live sibling state: ${(err as Error).message}`);
+    return null;
+  }
+}
+
+async function readRunnerHostMap(runnerIds: string[]): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  if (!redis || runnerIds.length === 0) return map;
+  const unique = [...new Set(runnerIds.filter(Boolean))];
+  if (unique.length === 0) return map;
+  try {
+    const values = await redis.mget(...unique.map((id) => `${RUNNER_HOST_PREFIX}${id}`));
+    for (let i = 0; i < unique.length; i++) {
+      const val = values[i];
+      if (val) map.set(unique[i]!, val);
+    }
+  } catch {
+    // Non-fatal; fallback checks still apply
+  }
+  return map;
+}
+
+export interface ReconcileOrphanedRunsOptions {
+  dockerHostId?: string | null;
+  liveHeartbeatRunnerIds?: ReadonlySet<string>;
+  runnerHostMap?: ReadonlyMap<string, string>;
+  now?: number;
+  onReconciledRun?: (run: RunJob) => Promise<void>;
+}
+
+/**
+ * Determine whether a RUNNING DB row (not tracked locally and not running in
+ * Docker on this host) belongs to a dead runner on this host. Pure helper for
+ * unit tests.
+ */
+export function isOrphanedRunRow(
+  row: Pick<RunJob, 'id' | 'runner_id' | 'runner_provider' | 'started_at'>,
+  ownActiveRunIds: ReadonlySet<string>,
+  liveDockerRunIds: ReadonlySet<string>,
+  runnerId: string,
+  options?: ReconcileOrphanedRunsOptions
+): boolean {
+  if (ownActiveRunIds.has(row.id) || liveDockerRunIds.has(row.id)) return false;
+  if (!options) return true;
+  if (row.runner_id === runnerId) return true;
+  if (!row.runner_id) return false;
+  if (options.liveHeartbeatRunnerIds?.has(row.runner_id)) return false;
+
+  if (options.dockerHostId && options.runnerHostMap?.get(row.runner_id) === options.dockerHostId) {
+    return true;
+  }
+
+  // Fallback for runs created before runner:host:* keys existed: a local-docker
+  // runner without a live heartbeat past the 90s pickup grace window is dead.
+  if (row.runner_provider === 'local-docker' && row.started_at) {
+    const now = options.now ?? Date.now();
+    return now - new Date(row.started_at).getTime() > ORPHAN_LOCAL_PICKUP_GRACE_MS;
+  }
+
+  return false;
+}
+
+/**
+ * Mark DB rows belonging to THIS runner (or a dead prior runner on this same
+ * Docker host) as FAILED if they are still RUNNING in PostgreSQL, not tracked
+ * in this process, AND have no live Docker container on this host.
  */
 export async function reconcileOrphanedRuns(
   dbPool: Pick<pg.Pool, 'query'>,
   ownActiveRunIds: ReadonlySet<string>,
   liveDockerRunIds: ReadonlySet<string>,
-  runnerId: string = config.runnerId
+  runnerId: string = config.runnerId,
+  options?: ReconcileOrphanedRunsOptions
 ): Promise<string[]> {
-  const result = await dbPool.query<{ id: string }>(
-    `SELECT id FROM runs WHERE status = 'RUNNING' AND runner_id = $1`,
-    [runnerId]
+  const result = options
+    ? await dbPool.query<RunJob>(`SELECT * FROM runs WHERE status = 'RUNNING'`)
+    : await dbPool.query<RunJob>(
+        `SELECT id, runner_id, runner_provider, started_at FROM runs WHERE status = 'RUNNING' AND runner_id = $1`,
+        [runnerId]
+      );
+
+  const orphanedRows = result.rows.filter((row) =>
+    isOrphanedRunRow(row, ownActiveRunIds, liveDockerRunIds, runnerId, options)
   );
-  const orphanedIds = result.rows
-    .map((r) => r.id)
-    .filter((id) => !ownActiveRunIds.has(id) && !liveDockerRunIds.has(id));
+  const orphanedIds = orphanedRows.map((r) => r.id);
   if (orphanedIds.length === 0) return [];
 
-  const updated = await dbPool.query<{ id: string }>(
+  const updated = await dbPool.query<RunJob>(
     `UPDATE runs
      SET status = 'FAILED',
          finished_at = NOW(),
          modified_at = NOW(),
          status_message = 'Runner restarted while run was in progress (container no longer running)'
      WHERE id = ANY($1) AND status = 'RUNNING'
-     RETURNING id`,
+     RETURNING *`,
     [orphanedIds]
   );
   const failedIds = updated.rows.map((r) => r.id);
@@ -373,8 +512,205 @@ export async function reconcileOrphanedRuns(
     console.warn(
       `[Runner] Reconciled ${String(failedIds.length)} orphaned RUNNING run(s) for ${runnerId}: ${failedIds.join(', ')}`
     );
+    if (options?.onReconciledRun) {
+      for (const failedRow of updated.rows) {
+        await options.onReconciledRun(failedRow).catch((err: unknown) => {
+          console.warn(
+            `[Runner] Post-reconcile cleanup failed for ${failedRow.id}: ${(err as Error).message}`
+          );
+        });
+      }
+    }
   }
   return failedIds;
+}
+
+/**
+ * Recover exited actor containers and re-attach to still-running actor
+ * containers left on this Docker host after a runner restart/recreation.
+ * Skips any run currently owned by a live sibling runner on the same host.
+ */
+export async function recoverHostActorContainers(
+  deps: {
+    db?: Pick<pg.Pool, 'query'>;
+    listContainers?: () => Promise<ActorContainerSnapshot[]>;
+    getSiblingState?: () => Promise<{
+      liveHeartbeatRunnerIds: ReadonlySet<string>;
+      liveSiblingRunIds: ReadonlySet<string>;
+    } | null>;
+    adoptContainer?: (run: RunJob, snap: ActorContainerSnapshot) => Promise<void>;
+    recoverExitedContainer?: (run: RunJob, snap: ActorContainerSnapshot) => Promise<void>;
+    stopOrphanContainer?: (runId: string) => Promise<void>;
+  } = {}
+): Promise<{ adopted: string[]; recovered: string[]; stopped: string[] }> {
+  const db = deps.db ?? pool;
+  const listContainers =
+    deps.listContainers ?? (() => listAllActorContainers(getEffectiveDefaultMemoryMb()));
+  const getSiblingState = deps.getSiblingState ?? readLiveSiblingState;
+  const stopOrphanContainer = deps.stopOrphanContainer ?? stopRun;
+
+  const siblingState = await getSiblingState();
+  if (!siblingState) {
+    return { adopted: [], recovered: [], stopped: [] };
+  }
+
+  const snapshots = await listContainers();
+  const adopted: string[] = [];
+  const recovered: string[] = [];
+  const stopped: string[] = [];
+
+  for (const snap of snapshots) {
+    if (
+      activeRunIds.has(snap.runId) ||
+      recoveringRunIds.has(snap.runId) ||
+      siblingState.liveSiblingRunIds.has(snap.runId)
+    ) {
+      continue;
+    }
+    if (
+      snap.runnerId &&
+      snap.runnerId !== config.runnerId &&
+      siblingState.liveHeartbeatRunnerIds.has(snap.runnerId)
+    ) {
+      continue;
+    }
+
+    const res = await db.query<RunJob>('SELECT * FROM runs WHERE id = $1', [snap.runId]);
+    const run = res.rows[0];
+    const isLiveState =
+      snap.state === 'running' || snap.state === 'created' || snap.state === 'restarting';
+
+    if (!run || run.status !== 'RUNNING') {
+      if (isLiveState) {
+        await stopOrphanContainer(snap.runId).catch((err: unknown) => {
+          console.warn(
+            `[Runner] Failed to stop stale container for ${snap.runId}: ${(err as Error).message}`
+          );
+        });
+        stopped.push(snap.runId);
+      }
+      continue;
+    }
+
+    if (isLiveState) {
+      if (deps.adoptContainer) {
+        await deps.adoptContainer(run, snap);
+      } else {
+        adoptRunningContainerInBackground(run, snap);
+      }
+      adopted.push(snap.runId);
+    } else {
+      recoveringRunIds.add(snap.runId);
+      try {
+        if (deps.recoverExitedContainer) {
+          await deps.recoverExitedContainer(run, snap);
+        } else {
+          await completeRecoveredContainer(run, snap);
+        }
+        recovered.push(snap.runId);
+      } finally {
+        recoveringRunIds.delete(snap.runId);
+      }
+    }
+  }
+
+  return { adopted, recovered, stopped };
+}
+
+function adoptRunningContainerInBackground(run: RunJob, snap: ActorContainerSnapshot): void {
+  const usableMb = Math.max(256, config.hostTotalMemoryMb - config.memoryReserveMb);
+  const effectiveMemoryMb = clampMemoryToHost(
+    run.memory_mbytes ?? snap.memoryMb ?? getEffectiveDefaultMemoryMb(),
+    config.hostTotalMemoryMb,
+    config.memoryReserveMb
+  );
+
+  activeRuns++;
+  activeRunIds.add(run.id);
+  activeRunMemoryMb.set(run.id, Math.min(effectiveMemoryMb, usableMb));
+  if (jobQueueInitialized && dockerHostId) {
+    void publishHostClaimsSnapshot();
+  }
+
+  console.log(`[Runner] Adopting surviving container ${snap.containerId} for run ${run.id}`);
+
+  void completeRecoveredContainer(run, snap).finally(() => {
+    activeRuns--;
+    activeRunIds.delete(run.id);
+    abortedRunIds.delete(run.id);
+    activeRunMemoryMb.delete(run.id);
+    if (jobQueueInitialized && dockerHostId) {
+      void publishHostClaimsSnapshot();
+    }
+  });
+}
+
+async function completeRecoveredContainer(
+  run: RunJob,
+  snap: ActorContainerSnapshot
+): Promise<void> {
+  const runId = run.id;
+  const effectiveMemoryMb = clampMemoryToHost(
+    run.memory_mbytes ?? snap.memoryMb ?? getEffectiveDefaultMemoryMb(),
+    config.hostTotalMemoryMb,
+    config.memoryReserveMb
+  );
+  const startedAt = run.started_at ? new Date(run.started_at) : new Date();
+  const timeoutSecs = run.timeout_secs ?? getEffectiveDefaultTimeoutSecs();
+
+  try {
+    let result: RunResult;
+    try {
+      result = await recoverOrAdoptContainer({
+        containerId: snap.containerId,
+        runId,
+        memoryMb: effectiveMemoryMb,
+        startedAt,
+        timeoutSecs,
+        isAborted: () => abortedRunIds.has(runId),
+      });
+    } finally {
+      await revokeRunTokens(pool, runId).catch((err: unknown) => {
+        console.warn(`[${runId}] Failed to revoke run token: ${(err as Error).message}`);
+      });
+    }
+    await finalizeRunResult(run, result, effectiveMemoryMb);
+  } catch (err) {
+    await handleRunProcessingError(run, err);
+  }
+}
+
+async function runHostRecoverySweep(): Promise<void> {
+  await publishRunnerHostMapping();
+  await recoverHostActorContainers();
+
+  const siblingState = await readLiveSiblingState();
+  if (!siblingState) return;
+
+  const liveContainers = await getHostActorContainerOccupancy(getEffectiveDefaultMemoryMb());
+  const runningRows = await pool.query<{ runner_id: string | null }>(
+    `SELECT DISTINCT runner_id FROM runs WHERE status = 'RUNNING' AND runner_id IS NOT NULL`
+  );
+  const runnerHostMap = await readRunnerHostMap(
+    runningRows.rows.map((r) => r.runner_id).filter((id): id is string => Boolean(id))
+  );
+
+  await reconcileOrphanedRuns(pool, activeRunIds, new Set(liveContainers.keys()), config.runnerId, {
+    dockerHostId,
+    liveHeartbeatRunnerIds: siblingState.liveHeartbeatRunnerIds,
+    runnerHostMap,
+    onReconciledRun: async (failedRun) => {
+      await revokeRunTokens(pool, failedRun.id).catch(() => undefined);
+      await writeLifecycleLog(
+        failedRun.id,
+        'ERROR',
+        'Runner restarted while run was in progress (container no longer running)'
+      );
+      await persistFailureLog(failedRun, 'FAILED');
+      await triggerWebhooks(failedRun.id, 'FAILED');
+      await maybeRetryRun(failedRun, failedRun.id);
+    },
+  });
 }
 
 export function stopProcessing(): void {
@@ -431,15 +767,9 @@ export async function initJobQueue(): Promise<void> {
   // Load live execution settings overrides from PostgreSQL (Settings UI)
   await refreshExecutionSettings(pool);
 
-  // Reconcile dead pre-restart runs stamped with this runner_id
+  // Reconcile dead pre-restart runs and adopt surviving actor containers on this host
   try {
-    const liveContainers = await getHostActorContainerOccupancy(getEffectiveDefaultMemoryMb());
-    await reconcileOrphanedRuns(
-      pool,
-      activeRunIds,
-      new Set(liveContainers.keys()),
-      config.runnerId
-    );
+    await runHostRecoverySweep();
   } catch (err) {
     console.warn(`[Runner] Startup orphan reconciliation failed: ${(err as Error).message}`);
   }
@@ -538,8 +868,8 @@ export async function startProcessing(): Promise<void> {
   })();
 
   // Periodic maintenance (every 30s): converge execution settings if a pub/sub
-  // message was missed, keep host-claims TTL alive for long runs, and reap any
-  // pre-restart orphaned runs whose Docker containers have since exited.
+  // message was missed, keep host-claims TTL alive for long runs, and recover/
+  // reconcile any orphaned containers or runs from crashed/restarted runners.
   void (async () => {
     while (!shuttingDown) {
       await sleep(30_000);
@@ -547,13 +877,7 @@ export async function startProcessing(): Promise<void> {
       await refreshExecutionSettings(pool);
       await publishHostClaimsSnapshot();
       try {
-        const liveContainers = await getHostActorContainerOccupancy(getEffectiveDefaultMemoryMb());
-        await reconcileOrphanedRuns(
-          pool,
-          activeRunIds,
-          new Set(liveContainers.keys()),
-          config.runnerId
-        );
+        await runHostRecoverySweep();
       } catch {
         // Non-fatal: next sweep retries
       }
@@ -615,6 +939,19 @@ export async function claimNextRun(
     WHERE id = (
       SELECT id FROM runs
       WHERE status = 'READY' AND (run_after IS NULL OR run_after <= NOW())
+        AND NOT EXISTS (
+          SELECT 1 FROM actors a
+          WHERE a.id = runs.actor_id
+            AND a.max_concurrent_runs IS NOT NULL
+            AND (
+              (
+                SELECT COUNT(*) FROM runs running
+                WHERE running.actor_id = runs.actor_id
+                  AND running.status = 'RUNNING'
+              ) >= a.max_concurrent_runs
+              OR NOT pg_try_advisory_xact_lock(hashtextextended('actor-concurrency:' || a.id, 0))
+            )
+        )
         AND ($4::int IS NULL OR (
           LEAST(COALESCE(memory_mbytes, $5), $6) <= $4
           AND NOT EXISTS (
@@ -624,6 +961,16 @@ export async function claimNextRun(
               AND LEAST(COALESCE(starved.memory_mbytes, $5), $6) > $4
               AND GREATEST(starved.created_at, COALESCE(starved.run_after, starved.created_at))
                     < NOW() - ($7::int * interval '1 second')
+              AND NOT EXISTS (
+                SELECT 1 FROM actors sa
+                WHERE sa.id = starved.actor_id
+                  AND sa.max_concurrent_runs IS NOT NULL
+                  AND (
+                    SELECT COUNT(*) FROM runs sr
+                    WHERE sr.actor_id = starved.actor_id
+                      AND sr.status = 'RUNNING'
+                  ) >= sa.max_concurrent_runs
+              )
           )
         ))
       ORDER BY priority DESC, created_at ASC
@@ -846,8 +1193,6 @@ export async function processNextRun(
  * Process a single run.
  */
 async function processRun(run: RunJob): Promise<void> {
-  const runId = run.id;
-
   // One effective (host-clamped) memory value for everything downstream:
   // the container limit, APIFY_MEMORY_MBYTES, and the OOM status message
   // must agree, or the actor sizes itself for RAM the cgroup won't grant.
@@ -953,50 +1298,55 @@ async function processRun(run: RunJob): Promise<void> {
       });
     }
 
-    // Determine final status
-    let status: string;
-    if (result.exitCode === 0) {
-      status = 'SUCCEEDED';
-    } else if (result.exitCode === 143) {
-      status = 'TIMED-OUT';
-    } else {
-      status = 'FAILED';
-    }
+    await finalizeRunResult(run, result, effectiveMemoryMb);
+  } catch (err) {
+    await handleRunProcessingError(run, err);
+  }
+}
 
-    // Operator-facing cause line. Log-line enrichment only matters for
-    // plain failures (OOM/timeout produce their own message) and costs a
-    // Redis round-trip, so skip it otherwise.
-    const statusMessage = buildRunStatusMessage({
-      status,
-      exitCode: result.exitCode,
-      oomKilled: result.oomKilled,
-      memoryMb: effectiveMemoryMb,
-      timeoutSecs: run.timeout_secs,
-      lastErrorLine:
-        status === 'FAILED' && !result.oomKilled ? await getLastErrorLogLine(run.id) : null,
-    });
+async function finalizeRunResult(
+  run: RunJob,
+  result: RunResult,
+  effectiveMemoryMb: number
+): Promise<void> {
+  const runId = run.id;
 
-    // Update run record. Persist exit_code alongside status so receivers
-    // reading the webhook payload (resource.exitCode) and the runs API see
-    // the real exit value rather than null.
-    //
-    // The `WHERE status = 'RUNNING'` guard is the lifecycle invariant: if
-    // the actor SDK called Actor.fail() (PUT /v2/actor-runs/:id with
-    // status=FAILED) while the container was alive, the run is already in
-    // a terminal state and we MUST NOT overwrite it from the container's
-    // exit code. Common scenario: actor catches its own error, calls
-    // Actor.fail(), the SDK then cleans up and the process exits 0 — the
-    // pre-fix code would have flipped the run back to SUCCEEDED, hiding
-    // the failure on the dashboard, in webhooks, and in the runs API.
-    //
-    // RETURNING to detect the no-op case so we can log it (operator
-    // signal that some other path won the race — usually Actor.fail()).
-    // COALESCE keeps any message written by an earlier path (e.g.
-    // Actor.fail() with a custom message) — we only fill the blank.
-    const updateResult = await queryWithRetry(
-      () =>
-        pool.query<{ status: string }>(
-          `
+  // Determine final status
+  let status: string;
+  if (result.exitCode === 0) {
+    status = 'SUCCEEDED';
+  } else if (result.exitCode === 143) {
+    status = 'TIMED-OUT';
+  } else {
+    status = 'FAILED';
+  }
+
+  // Operator-facing cause line. Log-line enrichment only matters for
+  // plain failures (OOM/timeout produce their own message) and costs a
+  // Redis round-trip, so skip it otherwise.
+  const statusMessage = buildRunStatusMessage({
+    status,
+    exitCode: result.exitCode,
+    oomKilled: result.oomKilled,
+    memoryMb: effectiveMemoryMb,
+    timeoutSecs: run.timeout_secs,
+    lastErrorLine:
+      status === 'FAILED' && !result.oomKilled ? await getLastErrorLogLine(run.id) : null,
+  });
+
+  // Update run record. Persist exit_code alongside status so receivers
+  // reading the webhook payload (resource.exitCode) and the runs API see
+  // the real exit value rather than null.
+  //
+  // The `WHERE status = 'RUNNING'` guard is the lifecycle invariant: if
+  // the actor SDK called Actor.fail() (PUT /v2/actor-runs/:id with
+  // status=FAILED) while the container was alive, the run is already in
+  // a terminal state and we MUST NOT overwrite it from the container's
+  // exit code.
+  const updateResult = await queryWithRetry(
+    () =>
+      pool.query<{ status: string }>(
+        `
       UPDATE runs
       SET status = $1, finished_at = $2, exit_code = $3,
           status_message = COALESCE(status_message, $4),
@@ -1004,126 +1354,92 @@ async function processRun(run: RunJob): Promise<void> {
       WHERE id = $5 AND status = 'RUNNING'
       RETURNING status
     `,
-          [status, result.finishedAt, result.exitCode, sanitizeStatusMessage(statusMessage), runId]
-        ),
-      `terminal UPDATE for run ${runId}`
-    );
+        [status, result.finishedAt, result.exitCode, sanitizeStatusMessage(statusMessage), runId]
+      ),
+    `terminal UPDATE for run ${runId}`
+  );
 
-    // Peak memory rides a SEPARATE best-effort UPDATE, deliberately NOT
-    // the load-bearing terminal one: observability must never decide a
-    // run's fate. Folded into the terminal UPDATE, a 42703 during a
-    // deploy-skew window (runner ahead of api-migrate's peak_memory_mb
-    // column) would throw the whole terminalization into the catch path —
-    // flipping an exit-0 run FAILED and re-executing it via maybeRetryRun.
-    // No status guard either: recording the peak is valid even when
-    // Actor.fail() won the terminal race.
-    if (result.peakMemoryMb !== null) {
-      try {
-        await pool.query(`UPDATE runs SET peak_memory_mb = $1 WHERE id = $2`, [
-          result.peakMemoryMb,
-          runId,
-        ]);
-      } catch (err) {
-        console.warn(`[${runId}] Failed to record peak memory: ${(err as Error).message}`);
-      }
-    }
-
-    // Separate best-effort UPDATE for network bandwidth counters so a
-    // deploy-skew window (runner ahead of api-migrate) never disrupts
-    // terminalization or peak memory persistence.
-    if (result.networkRxBytes !== null || result.networkTxBytes !== null) {
-      try {
-        await pool.query(
-          `UPDATE runs SET network_rx_bytes = $1, network_tx_bytes = $2 WHERE id = $3`,
-          [result.networkRxBytes, result.networkTxBytes, runId]
-        );
-      } catch (err) {
-        console.warn(`[${runId}] Failed to record network bandwidth: ${(err as Error).message}`);
-      }
-    }
-
-    if (updateResult.rowCount === 0) {
-      // Status was already terminal — re-read what's there so the rest of
-      // the function (webhooks, retry) sees the authoritative status.
-      const cur = await pool.query<{ status: string }>('SELECT status FROM runs WHERE id = $1', [
+  if (result.peakMemoryMb !== null) {
+    try {
+      await pool.query(`UPDATE runs SET peak_memory_mb = $1 WHERE id = $2`, [
+        result.peakMemoryMb,
         runId,
       ]);
-      const winning = cur.rows[0]?.status ?? status;
-      console.log(
-        `Run ${runId} container exited ${String(result.exitCode)} but run was already ${winning} (kept that). Likely Actor.fail() or abort.`
+    } catch (err) {
+      console.warn(`[${runId}] Failed to record peak memory: ${(err as Error).message}`);
+    }
+  }
+
+  if (result.networkRxBytes !== null || result.networkTxBytes !== null) {
+    try {
+      await pool.query(
+        `UPDATE runs SET network_rx_bytes = $1, network_tx_bytes = $2 WHERE id = $3`,
+        [result.networkRxBytes, result.networkTxBytes, runId]
       );
-      status = winning;
-    } else {
-      console.log(`Run ${runId} completed with status: ${status}`);
+    } catch (err) {
+      console.warn(`[${runId}] Failed to record network bandwidth: ${(err as Error).message}`);
     }
+  }
 
-    // Ingest Crawlee stats (SDK_CRAWLER_STATISTICS_0 from the run's KV
-    // store) so resource.stats in the webhook payload and the runs API
-    // carry real numbers instead of zero placeholders. Quiet no-op when
-    // the file isn't there (actor crashed before crawler.run()).
-    await ingestCrawlerStats(runId);
+  if (updateResult.rowCount === 0) {
+    const cur = await pool.query<{ status: string }>('SELECT status FROM runs WHERE id = $1', [
+      runId,
+    ]);
+    const winning = cur.rows[0]?.status ?? status;
+    console.log(
+      `Run ${runId} container exited ${String(result.exitCode)} but run was already ${winning} (kept that). Likely Actor.fail() or abort.`
+    );
+    status = winning;
+  } else {
+    console.log(`Run ${runId} completed with status: ${status}`);
+  }
 
-    // Archive logs for bad endings before the Redis copy expires.
-    await persistFailureLog(run, status);
+  await ingestCrawlerStats(runId);
+  await persistFailureLog(run, status);
+  await triggerWebhooks(runId, status);
 
-    // Trigger webhooks
-    await triggerWebhooks(runId, status);
+  if (status === 'FAILED') {
+    await maybeRetryRun(run, runId);
+  }
+}
 
-    if (status === 'FAILED') {
-      await maybeRetryRun(run, runId);
-    }
-  } catch (err) {
-    console.error(`Run ${runId} failed with error:`, err);
+async function handleRunProcessingError(run: RunJob, err: unknown): Promise<void> {
+  const runId = run.id;
+  console.error(`Run ${runId} failed with error:`, err);
 
-    // Surface the failure cause in the run's own log — operators triage
-    // from the log view, where runs used to end at the last INFO line
-    // (e.g. "Image ... pulled successfully") while the real error hid in
-    // status_message. Must precede persistFailureLog below so the archived
-    // RUN_LOG.txt carries it too. Best-effort by construction.
-    await writeLifecycleLog(runId, 'ERROR', `Run failed: ${(err as Error).message}`);
+  await writeLifecycleLog(runId, 'ERROR', `Run failed: ${(err as Error).message}`);
 
-    // Same `WHERE status = 'RUNNING'` guard as the success path: if the
-    // run reached a terminal state via another path (Actor.fail() →
-    // PUT /v2/actor-runs/:id, or POST /v2/actor-runs/:id/abort) while
-    // we were processing, we MUST NOT overwrite that status with
-    // 'FAILED'. Common scenario: operator aborts → container is killed
-    // → kill signal surfaces here as a thrown error → without this
-    // guard, the run flips ABORTED → FAILED, hiding the operator
-    // intent on the dashboard, in webhooks, and in the runs API.
-    const updateResult = await queryWithRetry(
-      () =>
-        pool.query<{ status: string }>(
-          `
+  const updateResult = await queryWithRetry(
+    () =>
+      pool.query<{ status: string }>(
+        `
       UPDATE runs
       SET status = 'FAILED', status_message = $1, finished_at = NOW(), modified_at = NOW()
       WHERE id = $2 AND status = 'RUNNING'
       RETURNING status
     `,
-          [sanitizeStatusMessage((err as Error).message), runId]
-        ),
-      `failure UPDATE for run ${runId}`
+        [sanitizeStatusMessage((err as Error).message), runId]
+      ),
+    `failure UPDATE for run ${runId}`
+  );
+
+  let webhookStatus = 'FAILED';
+  if (updateResult.rowCount === 0) {
+    const cur = await pool.query<{ status: string }>('SELECT status FROM runs WHERE id = $1', [
+      runId,
+    ]);
+    webhookStatus = cur.rows[0]?.status ?? 'FAILED';
+    console.log(
+      `Run ${runId} caught error but run was already ${webhookStatus} (kept that). Likely Actor.fail() or abort.`
     );
+  }
 
-    let webhookStatus = 'FAILED';
-    if (updateResult.rowCount === 0) {
-      // Terminal status was already set elsewhere — re-read so we fire
-      // the right ACTOR.RUN.* event (e.g. ABORTED, not FAILED).
-      const cur = await pool.query<{ status: string }>('SELECT status FROM runs WHERE id = $1', [
-        runId,
-      ]);
-      webhookStatus = cur.rows[0]?.status ?? 'FAILED';
-      console.log(
-        `Run ${runId} caught error but run was already ${webhookStatus} (kept that). Likely Actor.fail() or abort.`
-      );
-    }
-
-    await persistFailureLog(run, webhookStatus);
-    await triggerWebhooks(runId, webhookStatus);
-    if (webhookStatus === 'FAILED') {
-      await maybeRetryRun(run, runId, pool, redis, {
-        infraFailure: isInfraFailure((err as Error).message),
-      });
-    }
+  await persistFailureLog(run, webhookStatus);
+  await triggerWebhooks(runId, webhookStatus);
+  if (webhookStatus === 'FAILED') {
+    await maybeRetryRun(run, runId, pool, redis, {
+      infraFailure: isInfraFailure((err as Error).message),
+    });
   }
 }
 

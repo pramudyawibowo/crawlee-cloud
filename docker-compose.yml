@@ -92,6 +92,7 @@ services:
       - WEBHOOK_ALLOW_PRIVATE_CIDRS=${WEBHOOK_ALLOW_PRIVATE_CIDRS:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+    stop_grace_period: 70s
     depends_on:
       - api
       - redis

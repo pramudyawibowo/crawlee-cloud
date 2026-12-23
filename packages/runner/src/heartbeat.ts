@@ -204,6 +204,18 @@ export function stopHeartbeat(): void {
   }
 }
 
+/**
+ * Delete this runner's heartbeat key so a restarted replacement runner on the
+ * same host does not have to wait for the 90s TTL to adopt or reconcile runs.
+ */
+export async function clearHeartbeat(redis: Redis, runnerId: string): Promise<void> {
+  try {
+    await redis.del(`${HEARTBEAT_PREFIX}${runnerId}`);
+  } catch {
+    // Best-effort during shutdown; key expires via HEARTBEAT_TTL_SECS anyway
+  }
+}
+
 // ---- Functions for consumers (scaler) ----
 
 /**

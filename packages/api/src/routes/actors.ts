@@ -512,6 +512,7 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       defaultRunOptions?: Record<string, unknown>;
       maxRetries?: number;
       retryDelaySecs?: number;
+      maxConcurrentRuns?: number | null;
       priority?: boolean;
       proxyPassword?: string | null;
     };
@@ -523,6 +524,7 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       defaultRunOptions,
       maxRetries,
       retryDelaySecs,
+      maxConcurrentRuns,
       priority,
       version,
       proxyPassword,
@@ -591,8 +593,9 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
         UPDATE actors
         SET title = $1, description = $2, default_run_options = $3,
             max_retries = $4, retry_delay_secs = $5,
-            priority = $6, proxy_password_encrypted = $7, modified_at = NOW()
-        WHERE id = $8
+            max_concurrent_runs = $6,
+            priority = $7, proxy_password_encrypted = $8, modified_at = NOW()
+        WHERE id = $9
         ${RETURNING_WITH_USERNAME}
       `,
           [
@@ -603,6 +606,9 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
               : existing.rows[0].default_run_options,
             maxRetries ?? existing.rows[0].max_retries,
             retryDelaySecs ?? existing.rows[0].retry_delay_secs,
+            maxConcurrentRuns === undefined
+              ? (existing.rows[0].max_concurrent_runs ?? null)
+              : maxConcurrentRuns,
             priority ?? existing.rows[0].priority,
             proxyParam === undefined ? existing.rows[0].proxy_password_encrypted : proxyParam,
             existing.rows[0].id,
@@ -630,8 +636,8 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
         const id = nanoid();
         const result = await client.query<ActorRowWithUsername>(
           `
-      INSERT INTO actors (id, name, user_id, title, description, default_run_options, max_retries, retry_delay_secs, priority, proxy_password_encrypted, org_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      INSERT INTO actors (id, name, user_id, title, description, default_run_options, max_retries, retry_delay_secs, max_concurrent_runs, priority, proxy_password_encrypted, org_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
       ${RETURNING_WITH_USERNAME}
     `,
           [
@@ -643,6 +649,7 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
             defaultRunOptions ? JSON.stringify(defaultRunOptions) : null,
             maxRetries ?? 0,
             retryDelaySecs ?? 60,
+            maxConcurrentRuns ?? null,
             priority ?? false,
             encryptIfSet(proxyPassword) ?? null,
             ws.orgId || null,
@@ -708,6 +715,7 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       defaultRunOptions?: Record<string, unknown>;
       maxRetries?: number;
       retryDelaySecs?: number;
+      maxConcurrentRuns?: number | null;
       priority?: boolean;
       proxyPassword?: string | null;
       version?: string;
@@ -778,6 +786,10 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       if (updates.retryDelaySecs !== undefined) {
         setClauses.push(`retry_delay_secs = $${paramIndex++}`);
         values.push(updates.retryDelaySecs);
+      }
+      if (updates.maxConcurrentRuns !== undefined) {
+        setClauses.push(`max_concurrent_runs = $${paramIndex++}`);
+        values.push(updates.maxConcurrentRuns);
       }
       if (updates.priority !== undefined) {
         setClauses.push(`priority = $${paramIndex++}`);
@@ -1303,6 +1315,7 @@ function formatActor(row: ActorRowWithUsername) {
     defaultRunOptions: publicRunOptions(row.default_run_options),
     maxRetries: row.max_retries,
     retryDelaySecs: row.retry_delay_secs,
+    maxConcurrentRuns: row.max_concurrent_runs ?? null,
     priority: row.priority,
     hasProxyOverride: row.proxy_password_encrypted !== null,
     createdAt: row.created_at,

@@ -22,6 +22,7 @@ import {
   initJobQueue,
   startProcessing,
   stopProcessing,
+  cleanupRunnerPresence,
   getActiveRunCount,
   getActiveRunIds,
 } from './queue.js';
@@ -72,6 +73,12 @@ async function main() {
     console.log(`Found ${String(running.length)} running Actor containers`);
   }
 
+  // Initialize job queue FIRST so startup recovery inspects exited actor
+  // containers (capturing their real exit code / OOM state) and adopts live
+  // containers before cleanupDocker() prunes exited containers.
+  console.log('Initializing job queue...');
+  await initJobQueue();
+
   // Clean up stale Docker resources on startup
   await cleanupDocker();
   startPeriodicCleanup();
@@ -81,10 +88,6 @@ async function main() {
   if (config.prewarmImages.length > 0) {
     void prewarmConfiguredImages();
   }
-
-  // Initialize job queue (also loads live execution settings from DB)
-  console.log('Initializing job queue...');
-  await initJobQueue();
 
   console.log(
     `Effective execution limits: maxConcurrentRuns=${String(getEffectiveMaxConcurrentRuns())}, ` +
@@ -124,7 +127,9 @@ function setupGracefulShutdown(): (reason: string) => void {
     const forceExit = setTimeout(() => {
       const active = getActiveRunCount();
       console.error(`Shutdown timeout exceeded with ${String(active)} active runs, forcing exit`);
-      process.exit(1);
+      void cleanupRunnerPresence().finally(() => {
+        process.exit(1);
+      });
     }, shutdownTimeoutSecs * 1000);
 
     const checkInterval = setInterval(() => {
@@ -133,7 +138,10 @@ function setupGracefulShutdown(): (reason: string) => void {
         clearInterval(checkInterval);
         clearTimeout(forceExit);
         console.log('All runs completed, exiting');
-        process.exit(0);
+        void cleanupRunnerPresence().finally(() => {
+          process.exit(0);
+        });
+        return;
       }
       console.log(`Waiting for ${String(active)} active run(s) to finish...`);
     }, 2000);

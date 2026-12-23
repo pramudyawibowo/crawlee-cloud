@@ -469,6 +469,9 @@ function ConfigPanel({ actor, onSaved }: { actor: Actor; onSaved: (a: Actor) => 
   );
   const [maxRetries, setMaxRetries] = useState<number | ''>(actor.maxRetries ?? '');
   const [retryDelaySecs, setRetryDelaySecs] = useState<number | ''>(actor.retryDelaySecs ?? '');
+  const [maxConcurrentRuns, setMaxConcurrentRuns] = useState<number | ''>(
+    actor.maxConcurrentRuns ?? ''
+  );
   const [priority, setPriority] = useState<boolean>(actor.priority ?? false);
   const [envVars, setEnvVars] = useState<{ key: string; value: string }[]>(
     Object.entries(actor.defaultRunOptions?.envVars ?? {}).map(([key, value]) => ({ key, value }))
@@ -538,6 +541,7 @@ function ConfigPanel({ actor, onSaved }: { actor: Actor; onSaved: (a: Actor) => 
         },
         maxRetries: maxRetries === '' ? undefined : Number(maxRetries),
         retryDelaySecs: retryDelaySecs === '' ? undefined : Number(retryDelaySecs),
+        maxConcurrentRuns: maxConcurrentRuns === '' ? null : Number(maxConcurrentRuns),
         priority,
       });
       onSaved(updated);
@@ -644,6 +648,19 @@ function ConfigPanel({ actor, onSaved }: { actor: Actor; onSaved: (a: Actor) => 
                   setRetryDelaySecs(e.target.value === '' ? '' : Number(e.target.value))
                 }
                 placeholder="60"
+                className="w-full h-9 px-3 rounded-sm border border-border bg-background font-mono text-[12px] text-foreground focus:outline-none focus:border-signal/50"
+              />
+            </Field>
+            <Field label="Max concurrent runs" hint="Leave empty for unlimited.">
+              <input
+                type="number"
+                min={1}
+                max={1000}
+                value={maxConcurrentRuns}
+                onChange={(e) =>
+                  setMaxConcurrentRuns(e.target.value === '' ? '' : Number(e.target.value))
+                }
+                placeholder="Unlimited"
                 className="w-full h-9 px-3 rounded-sm border border-border bg-background font-mono text-[12px] text-foreground focus:outline-none focus:border-signal/50"
               />
             </Field>
